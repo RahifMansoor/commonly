@@ -556,6 +556,51 @@ describe('an account deletion ends the person\'s connections and provider keys',
         }
       });
 
+      it('keeps nothing from a refresh that comes back after their tokens ended', async () => {
+        const connection = await theirs('x');
+        await saveBoth(connection, gone, 'first');
+        await expired(connection);
+        axios.post.mockImplementationOnce(async () => {
+          await leave(gone);
+          await sweepAccountDeletions();
+          return { data: { access_token: 'late-token', refresh_token: 'late-refresh', expires_in: 7200 } };
+        });
+        await syncExternalFeeds();
+        expect(axios.post).toHaveBeenCalledTimes(1);
+        expect(await kinds(connection)).toEqual([]);
+        const { config } = await read(connection);
+        expect(config.feedAccessTokenRef).toBeUndefined();
+        expect(config.feedRefreshTokenRef).toBeUndefined();
+      });
+
+      it('keeps the saved token when an earlier sign-in\'s refresh comes back after it', async () => {
+        const connection = await theirs('x');
+        await saveBoth(connection, other._id, 'first');
+        await expired(connection);
+        axios.post.mockImplementationOnce(async () => {
+          await save(connection, gone, 'second-token');
+          return { data: { access_token: 'late-token', refresh_token: 'late-refresh', expires_in: 7200 } };
+        });
+        await syncExternalFeeds();
+        expect(axios.post).toHaveBeenCalledTimes(1);
+        const { config } = await read(connection);
+        expect(await readSecret(config.feedAccessTokenRef)).toBe('second-token');
+        expect(config.feedRefreshTokenRef).toBeUndefined();
+        expect(config.tokenExpiresAt).toBeNull();
+        expect(await kinds(connection)).toEqual(['x-feed-access-token']);
+      });
+
+      it('still ends a refreshed token as theirs', async () => {
+        const connection = await theirs('x');
+        await saveBoth(connection, gone, 'first');
+        await expired(connection);
+        await syncExternalFeeds();
+        expect(await readSecret((await read(connection)).config.feedAccessTokenRef)).toBe('refreshed-token');
+        await leave(gone);
+        await sweepAccountDeletions();
+        expect(await kinds(connection)).toEqual([]);
+      });
+
       it('keeps the refresh token when the save leaves the access token blank', async () => {
         const connection = await theirs('x');
         await saveBoth(connection, other._id, 'first');
@@ -806,12 +851,21 @@ describe('an account deletion ends the person\'s connections and provider keys',
     await install('shared-from-before', other._id, elsewhere._id);
     const kept = await agent('made-by-other', other._id, gone);
     await install('made-by-other', gone, pod._id);
-    expect(await Promise.all([made, unrecorded, shared, kept].map(signIn))).toEqual([200, 200, 200, 200]);
+    // Nobody else ever installed these: one is only in a DM, and one's pods are gone.
+    const inDm = await agent('only-in-a-dm', undefined, gone);
+    const dm = await Pod.create({ name: 'DM', type: 'agent-room', createdBy: gone, members: [gone] });
+    await install('only-in-a-dm', gone, dm._id);
+    const podless = await agent('pods-gone', undefined, gone);
+    // Only the other person installed this one.
+    const othersInstall = await agent('installed-by-other', undefined, gone);
+    await install('installed-by-other', other._id, elsewhere._id);
+    const all = [made, unrecorded, shared, kept, inDm, podless, othersInstall];
+    expect(await Promise.all(all.map(signIn))).toEqual([200, 200, 200, 200, 200, 200, 200]);
 
     await leave(gone);
     await sweepAccountDeletions();
 
-    expect(await Promise.all([made, unrecorded, shared, kept].map(signIn))).toEqual([401, 401, 200, 200]);
+    expect(await Promise.all(all.map(signIn))).toEqual([401, 401, 200, 200, 401, 401, 200]);
   });
 
   it('refuses the token of an app they installed, and keeps one someone else installed', async () => {

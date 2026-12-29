@@ -50,29 +50,41 @@ const withRecord = (config: Config, suppliedBy: SuppliedSetting[]): Config => {
 
 const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session/i;
 
-// A number (MAX_TOKENS), a switch (USE_AUTH) or a mode word (AUTH_MODE) is no
-// secret, whatever its name says.
-const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|[a-z_]{1,12}|api-key)?$/i;
+// A number (MAX_TOKENS), a switch (USE_AUTH), a mode word (AUTH_MODE), an address
+// (AUTH_URL) or a reference to a variable is no secret, whatever its name says.
+const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|[a-z_]{1,12}|api-key|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
+
+interface Held { name: string; held: string }
 
 /**
- * The values in a setting that its own names mark as secret, in a header, a
- * variable, an argument or an address, each together with where it is. An
- * argument's place is its flag, so adding another one doesn't move it.
+ * Every value in a setting with the name it goes by: a field, a variable, a
+ * header, the flag before an argument, or the `name=value` and `Name: value`
+ * inside a text. The word in front of a header's key isn't part of the key.
  */
-const secretsIn = (value: unknown, path: string[] = []): string[] => {
+const valuesIn = (value: unknown, name = ''): Held[] => {
   if (typeof value === 'string') {
-    const found = SECRET_NAME.test(path[path.length - 1] || '')
-      ? [[...path, value]]
-      : Array.from(value.matchAll(/([^\s=&?]+)=([^\s&]+)/g))
-        .filter(([, name]) => SECRET_NAME.test(name)).map(([, name, secret]) => [...path, name, secret]);
-    return found.filter((at) => !PLAIN_VALUE.test(at[at.length - 1])).map((at) => JSON.stringify(at));
+    const inside = [
+      ...Array.from(value.matchAll(/([^\s=&?]+)=([^\s&]+)/g)),
+      ...Array.from(value.matchAll(/(?:^|[\s=])([\w.-]+):\s*(\S.*)$/g)),
+    ].map(([, part, held]) => ({ name: part, held }));
+    return [{ name, held: value }, ...inside]
+      .map((one) => ({ name: one.name, held: one.held.trim().replace(/^(?:bearer|basic|token)\s+/i, '') }));
   }
   if (Array.isArray(value)) {
     // `--api-key`, then the key.
-    return value.flatMap((part, at) => (
-      secretsIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? [...path, String(value[at - 1])] : path)));
+    return value.flatMap((part, at) => valuesIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? String(value[at - 1]) : name));
   }
-  return Object.entries(asObject(value)).flatMap(([key, part]) => secretsIn(part, [...path, key]));
+  return Object.entries(asObject(value)).flatMap(([key, part]) => valuesIn(part, key));
+};
+
+/** The ones their own names mark as secret. */
+const secretsIn = (value: unknown): string[] => valuesIn(value)
+  .filter(({ name, held }) => SECRET_NAME.test(name) && !PLAIN_VALUE.test(held)).map(({ held }) => held);
+
+/** Whether any secret in `before` is a whole value in `after`, under whatever name. */
+const holdsSecretOf = (before: unknown, after: unknown): boolean => {
+  const now = new Set(valuesIn(after).map(({ held }) => held));
+  return secretsIn(before).some((secret) => now.has(secret));
 };
 
 const addressIn = (value: unknown): string => {
@@ -82,16 +94,14 @@ const addressIn = (value: unknown): string => {
 
 /**
  * Whether a saved setting still holds what its first supplier put in: any of
- * the secrets in it, still in its place, or, when it never had one, its
+ * the secrets in it, under whatever name, or, when it never had one, its
  * address. Changing another field doesn't make their key the writer's.
  */
 const stillTheirs = (before: unknown, after: unknown): boolean => {
   if (isDeepStrictEqual(before, after)) return true;
   if (typeof before === 'string' || typeof after === 'string') return false;
-  const secrets = secretsIn(before);
-  const now = new Set(secretsIn(after));
-  if (secrets.length) return secrets.some((secret) => now.has(secret));
-  if (now.size) return false;
+  if (secretsIn(before).length) return holdsSecretOf(before, after);
+  if (secretsIn(after).length) return false;
   const address = addressIn(before);
   if (address !== addressIn({})) return address === addressIn(after);
   const env = asObject(asObject(after).env);
@@ -101,15 +111,26 @@ const stillTheirs = (before: unknown, after: unknown): boolean => {
 /**
  * `after` with its record brought up to date: a new setting, or one whose
  * secret or address was replaced, is the writer's. Any other keeps whoever
- * `before` named, or nobody. A record already in `after` is ignored, since a
+ * `before` named, or nobody, and so does one that was renamed or took over the
+ * secret of another. A record already in `after` is ignored, since a
  * request could have sent it.
  */
 export const withSuppliers = (before: unknown, after: Config, writer: unknown): Config => {
-  const previous = new Map(settingsOf(before).map(({ key, value }) => [key, value]));
+  const earlier = settingsOf(before);
+  const settings = settingsOf(after);
+  const kept = new Set(settings.map(({ key }) => key));
+  const groupOf = ({ path }: Setting): string => path.slice(0, -1).join('.');
+  /** The earlier setting this one still is, or got its secret from. */
+  const cameFrom = (setting: Setting): Setting | undefined => (
+    earlier.find((one) => one.key === setting.key && stillTheirs(one.value, setting.value))
+    || earlier.find((one) => holdsSecretOf(one.value, setting.value))
+    || earlier.find((one) => !kept.has(one.key) && groupOf(one) === groupOf(setting) && stillTheirs(one.value, setting.value))
+  );
   const known = new Map(recordOf(before).map(({ key, by }) => [key, String(by)]));
-  return withRecord(after, settingsOf(after).flatMap(({ key, value }): SuppliedSetting[] => {
-    const by = previous.has(key) && stillTheirs(previous.get(key), value) ? known.get(key) : String(writer);
-    return by ? [{ key, by }] : [];
+  return withRecord(after, settings.flatMap((setting): SuppliedSetting[] => {
+    const source = cameFrom(setting);
+    const by = source ? known.get(source.key) : String(writer);
+    return by ? [{ key: setting.key, by }] : [];
   }));
 };
 

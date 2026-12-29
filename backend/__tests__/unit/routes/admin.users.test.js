@@ -4,6 +4,7 @@ jest.mock('../../../repositories/recordChainRepository', () => ({ deleteOpenings
 jest.mock('../../../models/AccountDeletion', () => ({
   updateOne: jest.fn().mockResolvedValue({}), exists: jest.fn().mockResolvedValue(null),
 }));
+jest.mock('../../../services/accountDeletionState', () => ({ dropReceiptIfNotLeaving: async () => {} }));
 // F718: the pods to check go into the receipt in the same write.
 jest.mock('../../../services/soloPodService', () => ({ candidatePodIdsOf: jest.fn().mockResolvedValue(['pod-a']) }));
 // Likewise the connections whose pods are told they ended.

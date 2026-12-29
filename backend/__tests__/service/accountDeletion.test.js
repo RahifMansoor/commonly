@@ -719,6 +719,70 @@ describe('Self-serve account deletion', () => {
     expect(await User.findById(user.id)).toBeNull();
   });
 
+  describe('with a receipt already there for an account that is not marked as leaving', () => {
+    const setUp = async () => {
+      const user = await makeUser({ billing: { subscriptionId: 'sub_again', subscriptionStatus: 'active' } });
+      const pod = await Pod.create({ name: 'Joined since', type: 'chat', createdBy: user._id, members: [user._id] });
+      const earlier = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      // An older receipt: no connections due, and its pod pass already done.
+      await AccountDeletion.create({ _id: user._id, createdAt: earlier, soloPodsDue: true, soloPodIds: [], soloPodsDeletedAt: earlier });
+      mockStripe.subscriptions.cancel.mockClear();
+      return { user, pod, earlier };
+    };
+
+    it.each(['their own request', 'an admin'])('%s cancels billing and starts from a fresh receipt', async (who) => {
+      const { user, pod, earlier } = await setUp();
+      let billedWith;
+      mockStripe.subscriptions.cancel.mockImplementationOnce(async () => {
+        billedWith = await AccountDeletion.countDocuments();
+        return { status: 'canceled' };
+      });
+      if (who === 'an admin') {
+        const admin = await makeUser({ role: 'admin' });
+        await request(app).delete(`/api/admin/users/${user.id}`)
+          .set('Authorization', `Bearer ${issueSessionToken(admin)}`).expect(200);
+      } else {
+        await deletion(app, issueSessionToken(user)).expect(204);
+      }
+      expect(mockStripe.subscriptions.cancel).toHaveBeenCalledTimes(1);
+      // Until billing passes there's no receipt, so a stop there is recovered.
+      expect(billedWith).toBe(0);
+      const receipt = await AccountDeletion.findById(user._id).lean();
+      expect(receipt).toMatchObject({ soloPodsDue: true, memoryDue: true, connectionsDue: true });
+      expect(receipt.createdAt.getTime()).toBeGreaterThan(earlier.getTime());
+      await sweepAccountDeletions();
+      expect(await User.findById(user.id)).toBeNull();
+      expect(await Pod.findById(pod._id)).toBeNull();
+    });
+
+    it('keeps the account when billing can\'t be cancelled', async () => {
+      const { user } = await setUp();
+      mockStripe.subscriptions.cancel.mockRejectedValueOnce(new Error('Provider unavailable'));
+      await deletion(app, issueSessionToken(user)).expect(503);
+      expect(await User.findById(user.id).lean()).not.toHaveProperty('accountDeletionRequestedAt');
+      expect(await AccountDeletion.countDocuments()).toBe(0);
+    });
+  });
+
+  it('a self-deletion whose billing step fails gives an admin\'s claim back, and the sweep finishes it', async () => {
+    const asked = new Date(Date.now() - 301000);
+    const user = await makeUser({
+      billing: { subscriptionId: 'sub_claimed', subscriptionStatus: 'active' },
+      accountDeletionRequestedAt: asked,
+      accountDeletionByAdmin: true,
+    });
+    mockStripe.subscriptions.cancel.mockRejectedValueOnce(new Error('Provider unavailable'));
+    await deletion(app, issueSessionToken(user)).expect(503);
+    expect(await User.findById(user.id).lean()).toMatchObject({ accountDeletionRequestedAt: asked, accountDeletionByAdmin: true });
+    expect(await AccountDeletion.countDocuments()).toBe(0);
+
+    await sweepAccountDeletions();
+    expect(await AccountDeletion.exists({ _id: user._id })).toBeTruthy();
+    await User.updateOne({ _id: user._id }, { $set: { accountDeletionRequestedAt: asked } });
+    await sweepAccountDeletions();
+    expect(await User.findById(user.id)).toBeNull();
+  });
+
   it('an admin delete whose receipt was saved carries on when the save reports an error', async () => {
     const admin = await makeUser({ role: 'admin' }); const user = await makeUser();
     const write = AccountDeletion.updateOne.bind(AccountDeletion);

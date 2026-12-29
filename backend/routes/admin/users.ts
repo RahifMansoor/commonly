@@ -2,6 +2,7 @@ import { isValidObjectId } from 'mongoose';
 import { AdminUserMutationError, withAdminUserMutation } from '../../services/adminUserMutationService';
 import { escapeRegExp } from '../../utils/escape';
 import { publicAppUrl } from '../../utils/publicAppUrl';
+import { dropReceiptIfNotLeaving } from '../../services/accountDeletionState';
 export {};
 const express = require('express');
 const crypto = require('crypto');
@@ -413,6 +414,7 @@ router.delete('/:userId', adminWriteLimiter, auth, adminAuth, async (req: any, r
       // that starts after this receipt exists skips its claim and billing preflight
       // (establishCleanupReceipt reads a receipt as a passed preflight). That holds,
       // because this delete cancels billing below before it writes the receipt.
+      await dropReceiptIfNotLeaving(String(target._id));
       const claimedAt = new Date();
       const claimed = await User.updateOne(
         { _id: target._id, accountDeletionRequestedAt: { $exists: false } },

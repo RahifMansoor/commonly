@@ -13,7 +13,7 @@ import { findHostedMcpEntry, HOSTED_MCP_ENTRIES } from '../integrations/hostedMc
 import { clearProviderKey, findProviderKeysOfOwner } from '../repositories/agentProviderKeyRepository';
 import { findGithubGigBindingsOf, removeGithubGigBinding } from '../repositories/githubGigBindingRepository';
 import {
-  announceLater, removeTheirSettings, removeUnrecordedSettings, rowsIfOnlyTheyInstalled, rowsWithTheirSettings,
+  announceLater, nobodyElseInstalled, removeTheirSettings, removeUnrecordedSettings, rowsWithTheirSettings,
   rowsWithUnrecordedSettings,
 } from './departedAgentSettings';
 
@@ -704,7 +704,7 @@ export const removeOwnedProviderKeys = async (userId: string): Promise<void> => 
 /**
  * The user tokens they made for agents, which would sign in as the agent. A
  * token from before its maker was recorded counts as theirs when they own the
- * agent and are its only installer, and otherwise stays. An app
+ * agent and nobody else ever installed it, and otherwise stays. An app
  * they own stays installed and listed, but its events no longer go to the
  * address they gave. The agents, the apps and other people's tokens stay.
  */
@@ -724,7 +724,7 @@ export const removeTokensTheyMade = async (userId: string): Promise<void> => {
   for (const { _id, botMetadata } of unrecorded) {
     const instanceId = String(botMetadata?.instanceId || 'default').toLowerCase();
     // eslint-disable-next-line no-await-in-loop
-    if (botMetadata?.agentName && (await rowsIfOnlyTheyInstalled(botMetadata.agentName, instanceId, userId)).length) {
+    if (botMetadata?.agentName && await nobodyElseInstalled(botMetadata.agentName, instanceId, userId)) {
       // eslint-disable-next-line no-await-in-loop
       await User.updateOne({ _id, apiTokenIssuedBy: null }, withoutToken);
     }

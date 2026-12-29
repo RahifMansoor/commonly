@@ -6,8 +6,9 @@
  *
  * Every writer goes through `storeFeedTokens` — the admin OAuth callback and save
  * forms (`routes/admin/globalIntegrations`), the generic connector create and
- * edit (`routes/integrations`), and the refresh write-back in
- * `services/externalFeedService`. Every reader goes through `readFeedAccessToken`
+ * edit (`routes/integrations`) — except the refresh write-back in
+ * `services/externalFeedService`, which only replaces what it was made from
+ * (`replaceRefreshedFeedTokens`). Every reader goes through `readFeedAccessToken`
  * / `readFeedRefreshToken`: the providers and the admin following lookup.
  *
  * There is no read of a row's own `config.accessToken`. No writer sets it any
@@ -71,8 +72,8 @@ export const takeFeedTokens = (
  * set on its config. A blank token writes nothing, so a caller that supplies only
  * an access token keeps the refresh ref already on the row. The store upserts on
  * `(integrationId, kind)`, so a rotation returns the same ref it replaces.
- * `suppliedBy` is who saved them when that isn't the row's owner, null when it
- * is, and left out by the sync's refresh, which changes nobody's sign-in.
+ * `suppliedBy` is who saved them when that isn't the row's owner, and null when
+ * it is.
  */
 export const storeFeedTokens = async (
   integrationId: string,
@@ -92,6 +93,23 @@ export const storeFeedTokens = async (
     refs.feedRefreshTokenRef = await connectorSecrets.put(integrationId, kinds.refresh, refreshToken, undefined, suppliedBy);
   }
   return refs;
+};
+
+/**
+ * Store the pair a refresh returned, only while the row's secrets still hold
+ * the ones that sync read. False when the access token was replaced or removed
+ * meanwhile: the new pair belongs to that earlier sign-in, so none of it is
+ * kept. The refs stay as they are, and so does whose sign-in it is.
+ */
+export const replaceRefreshedFeedTokens = async (
+  config: FeedRefs | null | undefined, read: FeedTokens, refreshed: FeedTokens,
+): Promise<boolean> => {
+  const replace = async (ref: string | undefined, held: string, next: string): Promise<boolean> => (
+    Boolean(ref && held && next) && connectorSecrets.replaceIfHolding(ref, held, next)
+  );
+  if (!await replace(config?.feedAccessTokenRef, material(read.accessToken), material(refreshed.accessToken))) return false;
+  await replace(config?.feedRefreshTokenRef, material(read.refreshToken), material(refreshed.refreshToken));
+  return true;
 };
 
 /**
@@ -149,6 +167,7 @@ module.exports = {
   isFeedType,
   takeFeedTokens,
   storeFeedTokens,
+  replaceRefreshedFeedTokens,
   dropFeedRefreshToken,
   readFeedAccessToken,
   readFeedRefreshToken,

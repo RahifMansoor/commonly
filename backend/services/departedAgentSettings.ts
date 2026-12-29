@@ -97,23 +97,31 @@ const identityOf = (row: Row) => ({
 });
 
 /**
- * Every row of an agent they are the only installer of, and none of any other
- * agent. An installer is whoever a pod row names, uninstalled rows included; a
- * DM's row, one a mention made and one an agent made name none. One whose
- * account is gone still counts as someone else.
+ * Every row of an agent, and whether they or anybody else ever installed it. An
+ * installer is whoever a pod row names, uninstalled rows included; a DM's row,
+ * one a mention made and one an agent made name none. One whose account is gone
+ * still counts as someone else.
  */
-export const rowsIfOnlyTheyInstalled = async (agentName: string, instanceId: string, userId: string): Promise<Row[]> => {
+const installersOf = async (
+  agentName: string, instanceId: string, userId: string,
+): Promise<{ rows: Row[]; they: boolean; somebodyElse: boolean }> => {
   const rows = await AgentInstallation.find(installationIdentityFilterForNames(identityNames(agentName), instanceId))
     .collation(IDENTITY_COLLATION).lean() as Row[];
   const inDm = await inDmPods(rows.map((row) => row.podId));
   const installers = rows.filter((row) => !row.config?.autoJoinSource && !inDm(row.podId))
     .flatMap((row) => row.installedBy || []);
-  if (!installers.some((installer) => String(installer) === userId)) return [];
   const others = installers.filter((installer) => String(installer) !== userId);
   const bots = await User.find({ _id: { $in: others }, isBot: true }).select('_id').lean();
   const isBot = new Set(bots.map((bot) => String(bot._id)));
-  return others.every((installer) => isBot.has(String(installer))) ? rows : [];
+  return {
+    rows, they: others.length < installers.length, somebodyElse: others.some((installer) => !isBot.has(String(installer))),
+  };
 };
+
+/** Whether nobody else ever installed the agent, also when they only talked to it in a DM or its pods are gone. */
+export const nobodyElseInstalled = async (agentName: string, instanceId: string, userId: string): Promise<boolean> => (
+  !(await installersOf(agentName, instanceId, userId)).somebodyElse
+);
 
 /**
  * Rows of agents only they ever installed that hold a setting nobody is
@@ -129,7 +137,8 @@ export const rowsWithUnrecordedSettings = async (userId: string): Promise<Row[]>
   const found = new Map<string, Row>();
   for (const { agentName, instanceId } of identities.values()) {
     // eslint-disable-next-line no-await-in-loop
-    const rows = await rowsIfOnlyTheyInstalled(agentName, instanceId, userId);
+    const { rows, they, somebodyElse } = await installersOf(agentName, instanceId, userId);
+    if (!they || somebodyElse) continue; // eslint-disable-line no-continue
     rows.filter((row) => withoutSettings(row.config, (by) => !by).ended.length)
       .forEach((row) => found.set(String(row._id), row));
   }

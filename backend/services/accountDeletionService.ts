@@ -14,6 +14,7 @@ import { AgentInstallation } from '../models/AgentRegistry';
 import { getObjectStore } from './objectStore';
 import { disconnectUserSessionSockets } from './sessionSocketService';
 import { cancelSubscriptionForDeletion } from './billingService';
+import { dropReceiptIfNotLeaving } from './accountDeletionState';
 import { DM_POD_TYPES_GUARD } from './agentIdentityService';
 import { deleteOpeningsFor } from '../repositories/recordChainRepository';
 import { deleteByoEventsFor } from './byoTelemetry';
@@ -361,10 +362,13 @@ const MAY_BE_DELETED = { $or: [{ role: { $ne: 'admin' as const } }, { accountDel
 // stale marker. Recovery retains a failed preflight for a later bounded retry.
 const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = true): Promise<void> => {
   const userId = String(user._id);
+  await dropReceiptIfNotLeaving(userId);
   // A receipt means billing preflight already succeeded. Otherwise claim the
   // non-admin row before Stripe. A stale claim recovers a crashed preflight;
   // the provider request is bounded below this five-minute lease.
   if (!await AccountDeletion.exists({ _id: userId })) {
+    // Only a claim at least that old can be taken over, so it is here to read.
+    const earlier = await User.findById(userId).select('accountDeletionRequestedAt accountDeletionByAdmin').lean();
     const claimedAt = new Date();
     const claimed = await User.updateOne({
       _id: userId,
@@ -382,9 +386,12 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
       await cancelSubscriptionForDeletion(userId, user.billing);
     } catch (error) {
       // Release only this attempt's claim. Credentials and uploads are intact.
+      // An admin's claim it took over goes back as it was, for the recovery.
       if (releaseOnBillingFailure) {
         await User.updateOne({ _id: userId, accountDeletionRequestedAt: claimedAt },
-          { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } });
+          earlier?.accountDeletionByAdmin && earlier.accountDeletionRequestedAt
+            ? { $set: { accountDeletionRequestedAt: earlier.accountDeletionRequestedAt } }
+            : { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } });
       }
       throw error;
     }
@@ -399,11 +406,6 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
       { $setOnInsert: {
         createdAt: new Date(), soloPodsDue: true, memoryDue: true, connectionsDue: true, soloPodIds, connectionsToAnnounce,
       } }, { upsert: true });
-  } else {
-    // The sweep works only on an account that is marked as leaving, or gone.
-    await User.updateOne({
-      _id: userId, isBot: { $ne: true }, role: { $ne: 'admin' }, accountDeletionRequestedAt: { $exists: false },
-    }, { $set: { accountDeletionRequestedAt: new Date() } });
   }
 };
 

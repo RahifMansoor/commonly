@@ -236,6 +236,21 @@ export const writeGenerationOf = async (ref: string): Promise<number | null> => 
   return typeof secret.writeGeneration === 'number' ? secret.writeGeneration : null;
 };
 
+/**
+ * Store `next` in `ref` only while it still holds `held`. It never creates one:
+ * false when the secret is gone or holds something else, with nothing written.
+ * For a token refresh, whose answer can come back after the token it was made
+ * from was replaced or removed.
+ */
+export const replaceIfHolding = async (ref: string, held: string, next: string): Promise<boolean> => {
+  if (!next) throw new ConnectorSecretConfigurationError('Connector secret material must not be empty.');
+  const secret = await ConnectorSecret.findById(ref) as IConnectorSecret | null;
+  const ring = parseKeyRing();
+  if (!secret || decrypt(secret, ring) !== held) return false;
+  const replaced = await ConnectorSecret.updateOne({ _id: secret._id, iv: secret.iv }, { $set: encrypt(next, ring) });
+  return replaced.matchedCount === 1;
+};
+
 export const revoke = async (ref: string | undefined): Promise<void> => {
   if (!ref) return;
   await ConnectorSecret.deleteOne({ _id: ref });
@@ -294,6 +309,7 @@ module.exports = {
   putIfAbsent,
   get,
   writeGenerationOf,
+  replaceIfHolding,
   revoke,
   revokeOwnWrite,
   writeMarkOf,

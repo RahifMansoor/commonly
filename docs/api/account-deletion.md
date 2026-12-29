@@ -64,14 +64,17 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   agent's settings from when `config.suppliedBy` did
   (`runtimeSettingSuppliers.ts`; only the server writes it, and a copied row
   carries it). An edited setting keeps its first supplier while any secret they
-  put in it is still in the same place, or, when it has no secret, while its
-  address is. Numbers, on/off values and one-word modes don't count as secrets,
+  put in it is still there, also under another name or in a renamed entry, or,
+  when it has no secret, while its address is. Numbers, on/off values, one-word
+  modes, plain addresses and references to a variable don't count as secrets,
   whatever their names say. A setting saved before that stays, unless the person
-  leaving is the agent's only installer: then it counts as theirs. The same goes
-  for a user token with no maker on record (`apiTokenIssuedBy`) on an agent they
-  own. Saving an X access token on its own replaces the whole sign-in: the
-  earlier refresh token and expiry go with it. Agent runtime keys with no
-  `AgentCredential` record also stay.
+  leaving is the agent's only installer: then it counts as theirs. A user
+  token with no maker on record (`apiTokenIssuedBy`) ends with the agent's owner
+  when nobody else ever installed the agent, also when it was only in a DM or
+  its pods are gone. Saving an X access token on its own replaces the whole
+  sign-in: the earlier refresh token and expiry go with it. A refresh that comes
+  back later only replaces tokens that still hold what it was made from; it
+  creates none. Agent runtime keys with no `AgentCredential` record also stay.
 - Which connections were on, and the pods each reached, is saved in the receipt
   (`connectionsToAnnounce`, ids and types only) before any membership or grant
   ends; a pod whose invite links stop, and an agent of someone else's whose
@@ -464,7 +467,13 @@ only when that mark says another admin asked.
 
 The sweep works only for an account that is gone or marked. A receipt whose
 account is present and unmarked is passed over, and only its place in the queue
-moves.
+moves. When that account is deleted, the receipt doesn't stand for a passed
+billing step: it is dropped, and the deletion claims the account, cancels billing
+and writes its own, with its own lists and due flags.
+
+A self-deletion can take over an admin's claim older than five minutes. If its
+billing step then fails, the admin's claim goes back as it was and the recovery
+finishes it.
 
 Each tick processes at most 100 receipts, ordered by the oldest attempt. Failed
 receipts also rotate to the back of the queue. One cleanup failure does not stop
