@@ -58,7 +58,7 @@ const withRecord = (config: Config, records: SuppliedSetting[]): Config => {
   return suppliedBy.length ? { ...rest, suppliedBy } : rest;
 };
 
-const SECRET_NAME = /key|token|secret|pass|pwd|auth(?!or(?:s|$|[_-]))|cred|bearer|cookie|session|(?:^|[_-])(?:pat|dsn|jwt|pin|otp|sig|signature)(?:$|[_-])/i;
+const SECRET_NAME = /key|token(?!i[sz])|secret|pass|pwd|auth(?!or(?:s|$|[_-]))|cred|bearer|cookie|session|(?:^|[_-])(?:pat|dsn|jwt|pin|otp|sig|signature)(?:$|[_-])/i;
 
 // Even a number or a common word is the secret under one of these.
 const ALWAYS_SECRET = /passw|passphrase|passcode|pwd|secret|(?:^|[_-])(?:pass|pin|otp)$/i;
@@ -66,8 +66,8 @@ const ALWAYS_SECRET = /passw|passphrase|passcode|pwd|secret|(?:^|[_-])(?:pass|pi
 // AUTH_DOMAIN and SESSION_REGION say where or how, not what the secret is. Nor do PATH or GITHUB_ORG.
 const PLAIN_NAME = /(?:^|[_-])(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|username|provider|model|version|level|port|ttl|timeout|path|lang|locale|tz|timezone|org|organi[sz]ation|project|team)$/i;
 
-// An account's id or an email can be in two people's tools, also as KEYCLOAK_CLIENT_ID.
-const ID_NAME = /(?:^|[_-])(?:id|ids|email)$/i;
+// An account's id or an email lets nobody in. SESSION_ID and AWS_ACCESS_KEY_ID say they might.
+const ID_NAME = /(?:^|[_-])(?:id|ids|email)$|[_-]sid$/i;
 
 // A number, a switch or mode word, a host, an address or a reference to a variable.
 const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabled|disabled|required|optional|token|basic|bearer|digest|jwt|oauth2?|header|cookie|api[-_]?key|(?:[a-z\d-]{1,63}\.){1,5}[a-z]{2,12}|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
@@ -75,8 +75,12 @@ const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabl
 // What else a value can be when its name says nothing of a secret.
 const PLAIN_WORD = /^(?:[a-z_]{1,12}|[~.]{0,2}\/[\w./-]*)$/i;
 
-// These are keys themselves: an address with a sign-in in it, and one made to post to.
-const KEY_ADDRESS = /:\/\/[^\s/@]+@|^https?:\/\/(?:hooks\.|\S*webhook)/i;
+// These are keys themselves: an address made to post to, and what well-known services call a key.
+const KEY_ADDRESS = /^https?:\/\/(?:hooks\.|\S*webhook)/i;
+const KNOWN_KEY = /^(?:sk-|gh[opsu]_|github_pat_|xox[abp]-|glpat-|ntn_)\S{16,}$/;
+// An address with a sign-in in it. The sign-in is looked at on its own.
+const SIGN_IN_ADDRESS = /^[\w+.-]+:\/\/[^\s/@]+@\S*$/;
+const SIGN_IN = /:\/\/([^\s/@:]*)(?::([^\s/@]*))?@/g;
 
 // `-e GITHUB_PAT=…` and `X-Team: …` in a command: a variable or header, as in `env` and `headers`.
 const VARIABLE_NAME = /^(?:[A-Z][A-Z\d_]*|[Xx]-[\w-]+)$/;
@@ -95,34 +99,34 @@ const looksLikeKey = (held: string): boolean => (
 );
 
 /** Some addresses carry a key as a part of their path. */
-const hasKeyInPath = (held: string): boolean => /^https?:\/\//i.test(held)
-  && held.split(/[?#\s]/)[0].split('/').slice(3).some(looksLikeKey);
+const keysInPath = (held: string): string[] => (/^https?:\/\//i.test(held)
+  ? held.split(/[?#\s]/)[0].split('/').slice(3).filter(looksLikeKey) : []);
 
-const isKeyAddress = (held: string): boolean => KEY_ADDRESS.test(held) || hasKeyInPath(held);
+const isKey = (held: string): boolean => KEY_ADDRESS.test(held) || KNOWN_KEY.test(held) || keysInPath(held).length > 0;
 
 /**
  * How sure it is that a value is a secret. A `strong` one is the same secret
  * wherever it turns up. A `weak` one is a password like `admin` or `4821`, which
  * says nothing under another name. A `likely` one has no name, or one that
- * doesn't say it's a secret: `acme-inc` or an account's id can be in two
- * people's tools, so it counts within one setting.
+ * doesn't say it's a secret: `acme-inc` can be in two people's tools, so it
+ * counts within one setting.
  */
 type Certainty = 'strong' | 'weak' | 'likely';
 
 const certaintyOf = ({ name, held, open }: Held): Certainty | null => {
-  if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD') return null;
-  if (isKeyAddress(held)) return 'strong';
+  if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD' || SIGN_IN_ADDRESS.test(held)) return null;
+  if (isKey(held)) return 'strong';
   const named = PLAIN_VALUE.test(held) || PLAIN_WORD.test(held) ? 'weak' : 'strong';
   // authDomain reads as auth_Domain.
   const words = name.replace(/([a-z\d])([A-Z])/g, '$1_$2');
   if (PLAIN_NAME.test(words)) return null;
   if (ALWAYS_SECRET.test(words)) return named;
   if (PLAIN_VALUE.test(held)) return null;
-  const isId = ID_NAME.test(words);
-  if (SECRET_NAME.test(words) && !isId) return named;
+  if (ID_NAME.test(words)) return SECRET_NAME.test(words) && !PLAIN_WORD.test(held) ? 'likely' : null;
+  if (SECRET_NAME.test(words)) return named;
   // A bare argument counts too when it looks like a key.
-  if (looksLikeKey(held)) return open && !isId ? 'strong' : 'likely';
-  return (open || SECRET_NAME.test(words)) && !PLAIN_WORD.test(held) ? 'likely' : null;
+  if (looksLikeKey(held)) return open ? 'strong' : 'likely';
+  return open && !PLAIN_WORD.test(held) ? 'likely' : null;
 };
 
 const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|token)\s+/i, '');
@@ -140,14 +144,32 @@ const pairsIn = (text: string): Held[] => {
   return [...assigned, ...headers].map((one) => ({ ...one, open: VARIABLE_NAME.test(one.name) }));
 };
 
+/** The password in each address in a text, or a token in its place. */
+const signInsIn = (text: string): Held[] => [...text.matchAll(SIGN_IN)].flatMap(([, user, password]) => [
+  ...(password ? [{ name: 'password', held: password, open: true }] : []),
+  // `https://<token>@host`, and `https://<token>:x@host`.
+  ...(user && (!password || looksLikeKey(user)) ? [{ name: '', held: user, open: true }] : []),
+]);
+
 /**
  * Every value in a setting with the name it goes by: a field, a variable, a
- * header, the flag before an argument, or a pair inside a text. The word in
- * front of a header's key isn't part of the key.
+ * header, the flag before an argument, or a part of a text. A key is taken out
+ * of the text around it, so it's still known when the rest is edited. The word
+ * in front of a header's key isn't part of the key.
  */
 const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   if (typeof value === 'string') {
-    return [{ name, held: value, open }, ...pairsIn(value)].map((one) => ({ ...one, held: bare(one.held) }));
+    // Settings written as JSON in one variable or argument.
+    if (/^\s*[{[]/.test(value)) {
+      try {
+        const inner = valuesIn(JSON.parse(value), name, open);
+        if (inner.some(certaintyOf)) return inner;
+      } catch { /* not JSON, or nested too deep to read: it's looked at as a text */ }
+    }
+    return [
+      { name, held: value, open }, ...pairsIn(value), ...signInsIn(value),
+      ...keysInPath(bare(value)).map((held) => ({ name: '', held, open: false })),
+    ].map((one) => ({ ...one, held: bare(one.held) }));
   }
   if (Array.isArray(value)) {
     // `--api-key`, then the key.
@@ -241,7 +263,9 @@ export const withSuppliers = (before: unknown, after: Config, writer: unknown): 
       || [...setting.values].some((held) => source.likely.has(held)))
       .forEach((source) => suppliersOfOne(source).forEach((by) => people.add(by)));
     if (people.size) {
-      const isNew = (held: string) => !whose.has(held) && !sources.some((source) => source.likely.has(held));
+      const isKnown = (held: string) => whose.has(held) || sources.some((source) => source.likely.has(held));
+      // An address edited around the key in its path has no new key in it.
+      const isNew = (held: string) => !isKnown(held) && !(keysInPath(held).length && keysInPath(held).every(isKnown));
       if ([...setting.secrets, ...setting.likely].some(isNew)
         || [...setting.weak].some((one) => !sources.some((source) => source.weak.has(one)))) {
         people.add(String(writer));

@@ -95,14 +95,14 @@ describe('whose each key in an agent\'s settings is', () => {
   });
 
   it.each([
-    ['GITHUB_PAT', 'ann-pat'], ['DATABASE_URL', 'postgres://crm:ann-pw@db.example.com/crm'], ['SLACK_URL', 'https://hooks.example.com/T1/B1'],
+    ['GITHUB_PAT', 'ann-pat'], ['DATABASE_URL', 'postgres://crm:ann-pw@db.example.com/crm', 'postgres://crm:bob-pw@db.example.com/crm'], ['SLACK_URL', 'https://hooks.example.com/T1/B1'],
     ['PASSWORD', 'hunter'], ['DB_PIN', '4821'], ['CRM_ACCESS', 'ann-9f2c'], ['PASSPORT', 'ann-passport'],
-  ])('knows the value of %s for a key', (name, value) => {
+  ])('knows the value of %s for a key', (name, value, another = `${value}2`) => {
     const tool = (env, ...args) => stdio(['crm', ...args], env);
     const then = (next) => peopleOf(withSuppliers(recorded([tool({ [name]: value })], ['ann']), { environment: { mcp: [next] } }, 'bob'));
     expect(then(tool({ [name]: value }, '--fast'))).toEqual(['crm:ann']);
     expect(then(tool({ [name]: value, API_KEY: 'bob-key' }))).toEqual(['crm:ann', 'crm:bob']);
-    expect(then(tool({ [name]: `${value}2` }))).toEqual(['crm:bob']);
+    expect(then(tool({ [name]: another }))).toEqual(['crm:bob']);
   });
 
   it('records a person once for two tools with one name, however often they are saved', () => {
@@ -138,6 +138,54 @@ describe('whose each key in an agent\'s settings is', () => {
     const then = (...mcp) => peopleOf(withSuppliers(saved, { environment: { mcp } }, 'bob'));
     expect(then(tool('ann-key'), tool('bob-key', { name: 'mail' }))).toEqual(['crm:ann', 'mail:bob']);
     expect(then(tool('bob-key'))).toEqual(['crm:bob']);
+  });
+
+  const LONG = 'a1b2c3d4e5f6a1b2c3d4';
+  const notion = (key, version) => stdio(['crm'], {
+    OPENAPI_MCP_HEADERS: JSON.stringify({ Authorization: `Bearer ${key}`, 'Notion-Version': version }),
+  });
+  it.each([
+    ['headers written as JSON', notion('ann-key', '2022-06-28'), notion('ann-key', '2025-09-03'), notion('bob-key', '2022-06-28')],
+    ['options written as JSON', stdio(['crm', '--config', '{"apiKey":"ann-key","fast":false}']),
+      stdio(['crm', '--config', '{"apiKey":"ann-key","fast":true}']), stdio(['crm', '--config', '{"apiKey":"bob-key","fast":false}'])],
+    ['a connection string', stdio(['crm', 'postgresql://app:ann-pw@db.example.com/crm']),
+      stdio(['crm', 'postgresql://app:ann-pw@db.example.com/crm?sslmode=require']), stdio(['crm', 'postgresql://app:bob-pw@db.example.com/crm'])],
+    ['a connection string with a weak password', stdio(['crm'], { DATABASE_URL: 'postgresql://app:postgres@db.example.com/crm' }),
+      stdio(['crm'], { DATABASE_URL: 'postgresql://app:postgres@db.example.com/two' }), stdio(['crm'], { DATABASE_URL: 'postgresql://app:bob-pw@db.example.com/crm' })],
+    ['an address with a token', http({ url: `https://${LONG}@crm.example.com/mcp` }),
+      http({ url: `https://${LONG}@crm.example.com/sse` }), http({ url: 'https://b1b2c3d4e5f6a1b2c3d4@crm.example.com/mcp' })],
+    ['an address with a key in its path', http({ url: `https://crm.example.com/s/${LONG}/mcp` }),
+      http({ url: `https://crm.example.com/s/${LONG}/sse` }), http({ url: 'https://crm.example.com/s/b1b2c3d4e5f6a1b2c3d4/mcp' })],
+  ])('follows the key in %s when the rest is edited', (_, first, edited, replaced) => {
+    const then = (next) => peopleOf(withSuppliers(recorded([first], ['ann']), { environment: { mcp: [next] } }, 'bob'));
+    expect(then(edited)).toEqual(['crm:ann']);
+    expect(then(replaced)).toEqual(['crm:bob']);
+  });
+
+  it('follows a key out of JSON into a variable of its own', () => {
+    expect(peopleOf(withSuppliers(recorded([notion('ann-key', '2022-06-28')], ['ann']), {
+      environment: { mcp: [stdio(['crm'], { NOTION_TOKEN: 'ann-key' })] },
+    }, 'bob'))).toEqual(['crm:ann']);
+  });
+
+  it('reads settings nested very deep as a text', () => {
+    const text = `${'['.repeat(40000)}${']'.repeat(40000)}`;
+    expect(peopleOf(withSuppliers({}, { environment: { mcp: [stdio(['crm', text])] } }, 'bob'))).toEqual(['crm:bob']);
+  });
+
+  it.each([
+    ['CLOUDFLARE_ACCOUNT_ID', LONG], ['TWILIO_ACCOUNT_SID', LONG], ['GIT_AUTHOR_EMAIL', 'team@acme.example'],
+    ['REPO_URL', 'ssh://git@git.example.com/crm.git'],
+  ])('is the writer\'s alone once they replaced the key beside an unchanged %s', (name, value) => {
+    const tool = (API_TOKEN) => stdio(['crm'], { API_TOKEN, [name]: value });
+    expect(peopleOf(withSuppliers(recorded([tool('ann-key')], ['ann']), { environment: { mcp: [tool('bob-key')] } }, 'bob')))
+      .toEqual(['crm:bob']);
+  });
+
+  it('follows a well-known kind of key into another tool, also with no name', () => {
+    const key = 'ghp_abcdefghijklmnopqrstuvwxyz';
+    const second = { ...stdio(['mail', key]), name: 'mail' };
+    expect(peopleOf(withSuppliers(recorded([stdio(['crm', key])], ['ann']), { environment: { mcp: [second] } }, 'bob'))).toEqual(['mail:ann']);
   });
 
   it('follows a key with no name within its own tool only', () => {

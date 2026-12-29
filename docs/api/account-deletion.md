@@ -67,9 +67,10 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   every secret that was there is replaced; moving one to another name or a
   renamed entry changes nothing. Two kinds count for less: a short word or number
   under a name like `DB_PASSWORD` only counts under that name. A value with no
-  name, an id, an email or one whose name doesn't say what it is only counts
-  within its own setting, unless it's a named one that looks like a key and isn't
-  an id. A package and its version isn't a key. A setting with no secret goes by its address.
+  name, or whose name doesn't say what it is, only counts within its own setting,
+  unless it's a named one that looks like a key. An account's id, an email and a
+  package with its version aren't keys. A key inside JSON, an address or a longer
+  text is followed on its own, so editing the rest changes nothing. A setting with no secret goes by its address.
   A tool holding two people's keys goes whole when either leaves. In a tool's
   variables and headers and in a skill's settings, a value counts as a secret
   unless it plainly isn't one: a number, an on/off value, a short word, a host,
