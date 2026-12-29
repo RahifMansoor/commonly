@@ -703,11 +703,70 @@ describe('Self-serve account deletion', () => {
     expect(await User.findById(user.id)).toBeNull();
   });
 
-  it('the sweep never deletes a row whose receipt has no deletion claim on it', async () => {
+  it('the sweep leaves an account with no deletion claim on it alone, even with a receipt', async () => {
     const user = await makeUser();
-    await AccountDeletion.create({ _id: user._id });
+    await addFile(user, 'kept.png');
+    await opening(String(user._id));
+    await AccountDeletion.create({ _id: user._id, soloPodsDue: true, memoryDue: true, connectionsDue: true });
     await sweepAccountDeletions();
-    expect(await User.findById(user.id)).not.toBeNull();
+    expect((await User.findById(user.id)).username).toBe(user.username);
+    expect(await File.countDocuments({ uploadedBy: user._id })).toBe(1);
+    expect(await openingsOf(String(user._id))).toBeGreaterThan(0);
+    // It keeps its turn in the queue, so it holds back no other receipt.
+    expect((await AccountDeletion.findById(user._id)).lastSweptAt).toBeTruthy();
+    // They can still delete the account themselves.
+    await deletion(app, issueSessionToken(user)).expect(204);
+    expect(await User.findById(user.id)).toBeNull();
+  });
+
+  it('an admin delete whose receipt was saved carries on when the save reports an error', async () => {
+    const admin = await makeUser({ role: 'admin' }); const user = await makeUser();
+    const write = AccountDeletion.updateOne.bind(AccountDeletion);
+    jest.spyOn(AccountDeletion, 'updateOne').mockImplementationOnce(async (...args) => {
+      await write(...args);
+      throw new Error('reply lost');
+    });
+    await request(app).delete(`/api/admin/users/${user.id}`)
+      .set('Authorization', `Bearer ${issueSessionToken(admin)}`).expect(200);
+    expect(await User.findById(user.id)).toBeNull();
+    expect(await AccountDeletion.exists({ _id: user._id })).toBeTruthy();
+  });
+
+  it('an admin delete whose receipt was not saved leaves the account as it was', async () => {
+    const admin = await makeUser({ role: 'admin' }); const user = await makeUser();
+    await addFile(user, 'still-here.png');
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(AccountDeletion, 'updateOne').mockRejectedValueOnce(new Error('store unavailable'));
+    await request(app).delete(`/api/admin/users/${user.id}`)
+      .set('Authorization', `Bearer ${issueSessionToken(admin)}`).expect(500);
+    log.mockRestore();
+    await sweepAccountDeletions();
+    const kept = await User.findById(user.id).lean();
+    expect(kept).not.toHaveProperty('accountDeletionRequestedAt');
+    expect(kept).not.toHaveProperty('accountDeletionByAdmin');
+    expect(await AccountDeletion.countDocuments()).toBe(0);
+    expect(await File.countDocuments({ uploadedBy: user._id })).toBe(1);
+    await request(app).get('/session-probe').set('Authorization', `Bearer ${issueSessionToken(user)}`).expect(204);
+  });
+
+  it.each(['user', 'admin'])('the sweep finishes an admin delete of a %s when its receipt could not be checked', async (role) => {
+    const admin = await makeUser({ role: 'admin' }); const user = await makeUser({ role });
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const write = jest.spyOn(AccountDeletion, 'updateOne').mockRejectedValueOnce(new Error('store unavailable'));
+    const check = jest.spyOn(AccountDeletion, 'exists').mockRejectedValueOnce(new Error('store unavailable'));
+    await request(app).delete(`/api/admin/users/${user.id}`)
+      .set('Authorization', `Bearer ${issueSessionToken(admin)}`).expect(500);
+    log.mockRestore(); write.mockRestore(); check.mockRestore();
+    expect((await User.findById(user.id)).accountDeletionRequestedAt).toBeTruthy();
+
+    const old = () => User.updateOne({ _id: user._id }, { $set: { accountDeletionRequestedAt: new Date(Date.now() - 301000) } });
+    await old();
+    await sweepAccountDeletions();
+    expect(await AccountDeletion.exists({ _id: user._id })).toBeTruthy();
+    // The recovery took a fresh claim; the row goes once that is past its lease.
+    await old();
+    await sweepAccountDeletions();
+    expect(await User.findById(user.id)).toBeNull();
   });
 
   it('leaves the account and uploads intact if subscription cancellation fails', async () => {
@@ -980,7 +1039,8 @@ describe('Self-serve account deletion', () => {
   });
 
   it('continues past one failed receipt and reports aggregate failure after cleaning the next', async () => {
-    const a = await makeUser(); const b = await makeUser();
+    const marked = { accountDeletionRequestedAt: new Date() };
+    const a = await makeUser(marked); const b = await makeUser(marked);
     await AccountDeletion.create([{ _id: a._id }, { _id: b._id }]);
     await addFile(a, 'fail.png'); await addFile(b, 'clean.png');
     const remove = getObjectStore().delete.bind(getObjectStore());
@@ -997,7 +1057,7 @@ describe('Self-serve account deletion', () => {
   });
 
   it('skips a sweep held by another worker and recovers an expired lease', async () => {
-    const user = await makeUser(); await AccountDeletion.create({ _id: user._id });
+    const user = await makeUser({ accountDeletionRequestedAt: new Date() }); await AccountDeletion.create({ _id: user._id });
     await addFile(user, 'lease.png');
     await SchedulerLease.create({ _id: 'account-deletion-sweep', ownerId: 'another-worker',
       expiresAt: new Date(Date.now() + 120000) });

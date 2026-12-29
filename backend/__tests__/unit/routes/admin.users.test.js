@@ -1,7 +1,9 @@
 // This fixture stubs User and auth; real lock/authorization behavior is tested
 // across Mongo in service/adminRoleConcurrency.test.js.
 jest.mock('../../../repositories/recordChainRepository', () => ({ deleteOpeningsFor: jest.fn().mockResolvedValue(0) }));
-jest.mock('../../../models/AccountDeletion', () => ({ updateOne: jest.fn().mockResolvedValue({}) }));
+jest.mock('../../../models/AccountDeletion', () => ({
+  updateOne: jest.fn().mockResolvedValue({}), exists: jest.fn().mockResolvedValue(null),
+}));
 // F718: the pods to check go into the receipt in the same write.
 jest.mock('../../../services/soloPodService', () => ({ candidatePodIdsOf: jest.fn().mockResolvedValue(['pod-a']) }));
 // Likewise the connections whose pods are told they ended.
@@ -211,10 +213,43 @@ describe('admin users routes', () => {
     const claimedAt = User.updateOne.mock.calls[0][1].$set.accountDeletionRequestedAt;
     expect(User.updateOne).toHaveBeenLastCalledWith(
       { _id: target._id, accountDeletionRequestedAt: claimedAt },
-      { $unset: { accountDeletionRequestedAt: 1 } },
+      { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } },
     );
     expect(User.findOneAndDelete).not.toHaveBeenCalled();
     expect(deleteOpeningsFor).not.toHaveBeenCalled();
+  });
+
+  it('carries on when the save reports an error but the receipt is there', async () => {
+    const target = { _id: '000000000000000000000002', role: 'user', isBot: false };
+    User.findById.mockResolvedValue(target);
+    User.updateOne.mockResolvedValue({ matchedCount: 1 });
+    User.findOneAndDelete.mockResolvedValue(target);
+    AccountDeletion.updateOne.mockRejectedValueOnce(new Error('reply lost'));
+    AccountDeletion.exists.mockResolvedValueOnce({ _id: target._id });
+    const res = createRes();
+
+    await getRouteHandler('/:userId', 'delete')({ params: { userId: target._id }, user: { id: 'admin-1' } }, res);
+
+    expect(res.json).toHaveBeenCalledWith({ message: 'User deleted successfully' });
+    // Only the claim: nothing hands the person back.
+    expect(User.updateOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the claim for the sweep when the receipt can\'t be read back', async () => {
+    const target = { _id: '000000000000000000000002', role: 'admin', isBot: false };
+    User.findById.mockResolvedValue(target);
+    User.countDocuments.mockResolvedValue(2);
+    User.updateOne.mockResolvedValue({ matchedCount: 1 });
+    AccountDeletion.updateOne.mockRejectedValueOnce(new Error('store unavailable'));
+    AccountDeletion.exists.mockRejectedValueOnce(new Error('store unavailable'));
+    const res = createRes();
+
+    await getRouteHandler('/:userId', 'delete')({ params: { userId: target._id }, user: { id: 'admin-1' } }, res);
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(User.updateOne).toHaveBeenCalledTimes(1);
+    expect(User.updateOne.mock.calls[0][1].$set).toMatchObject({ accountDeletionByAdmin: true });
+    expect(User.findOneAndDelete).not.toHaveBeenCalled();
   });
 
   it('answers success when the row went but the ids didn\'t: the receipt lets the sweep finish', async () => {
@@ -269,7 +304,7 @@ describe('admin users routes', () => {
       const claimedAt = User.updateOne.mock.calls[0][1].$set.accountDeletionRequestedAt;
       expect(User.updateOne).toHaveBeenLastCalledWith(
         { _id: target._id, accountDeletionRequestedAt: claimedAt },
-        { $unset: { accountDeletionRequestedAt: 1 } },
+        { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } },
       );
       expect(AccountDeletion.updateOne).not.toHaveBeenCalled();
       expect(User.findOneAndDelete).not.toHaveBeenCalled();

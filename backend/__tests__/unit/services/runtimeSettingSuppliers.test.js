@@ -29,6 +29,11 @@ describe('whose each key in an agent\'s settings is', () => {
     ['the key beside a plain variable', stdio(['crm'], { CRM_TOKEN: 'ann-key', REGION: 'a' }), stdio(['crm'], { CRM_TOKEN: 'bob-key', REGION: 'a' }), 'bob'],
     ['an argument beside the key', stdio(['crm', '--api-key', 'ann-key']), stdio(['crm', '--api-key', 'ann-key', '--fast']), 'ann'],
     ['the key in an argument', stdio(['crm', '--api-key=ann-key', '--fast']), stdio(['crm', '--api-key=bob-key', '--fast']), 'bob'],
+    ...[['MAX_TOKENS', '4096'], ['AUTH_MODE', 'token'], ['USE_AUTH', '1'], ['KEY_ROTATION', 'true']].map(([name, value]) => [
+      `the key beside an unchanged ${name}`, stdio(['crm'], { API_KEY: 'ann-key', [name]: value }), stdio(['crm'], { API_KEY: 'bob-key', [name]: value }), 'bob',
+    ]),
+    ['a plain setting beside the key', stdio(['crm'], { API_KEY: 'ann-key', MAX_TOKENS: '4096' }), stdio(['crm'], { API_KEY: 'ann-key', MAX_TOKENS: '8192' }), 'ann'],
+    ['the key, its old value left in a plain variable', stdio(['crm'], { API_KEY: 'ann-key', NOTE: 'x' }), stdio(['crm'], { API_KEY: 'bob-key', NOTE: 'was ann-key' }), 'bob'],
   ])('%s changed: it is the writer\'s only when the key or address was replaced', (_, first, then, whose) => {
     const saved = { environment: { mcp: [first] }, suppliedBy: [{ key: 'environment.mcp.crm', by: 'ann' }] };
     expect(withSuppliers(saved, { environment: { mcp: [then] } }, 'bob').suppliedBy).toEqual([{ key: 'environment.mcp.crm', by: whose }]);

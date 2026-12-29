@@ -353,6 +353,10 @@ const deleteOwnedUploads = async (userId: string): Promise<void> => {
   }
 };
 
+// An admin gives up the role before deleting their own account. Another admin
+// can delete one who still has it, and says so on the claim.
+const MAY_BE_DELETED = { $or: [{ role: { $ne: 'admin' as const } }, { accountDeletionByAdmin: true }] };
+
 // Only called after request re-authentication or for an already authorized,
 // stale marker. Recovery retains a failed preflight for a later bounded retry.
 const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = true): Promise<void> => {
@@ -363,9 +367,12 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
   if (!await AccountDeletion.exists({ _id: userId })) {
     const claimedAt = new Date();
     const claimed = await User.updateOne({
-      _id: userId, isBot: { $ne: true }, role: { $ne: 'admin' },
-      $or: [{ accountDeletionRequestedAt: { $exists: false } },
-        { accountDeletionRequestedAt: { $lt: new Date(claimedAt.getTime() - 300_000) } }],
+      _id: userId,
+      isBot: { $ne: true },
+      $and: [MAY_BE_DELETED, {
+        $or: [{ accountDeletionRequestedAt: { $exists: false } },
+          { accountDeletionRequestedAt: { $lt: new Date(claimedAt.getTime() - 300_000) } }],
+      }],
     }, { $set: { accountDeletionRequestedAt: claimedAt } });
     if (claimed.matchedCount !== 1) {
       throw new AccountDeletionError(409, 'ACCOUNT_CHANGED',
@@ -377,7 +384,7 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
       // Release only this attempt's claim. Credentials and uploads are intact.
       if (releaseOnBillingFailure) {
         await User.updateOne({ _id: userId, accountDeletionRequestedAt: claimedAt },
-          { $unset: { accountDeletionRequestedAt: 1 } });
+          { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } });
       }
       throw error;
     }
@@ -392,6 +399,11 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
       { $setOnInsert: {
         createdAt: new Date(), soloPodsDue: true, memoryDue: true, connectionsDue: true, soloPodIds, connectionsToAnnounce,
       } }, { upsert: true });
+  } else {
+    // The sweep works only on an account that is marked as leaving, or gone.
+    await User.updateOne({
+      _id: userId, isBot: { $ne: true }, role: { $ne: 'admin' }, accountDeletionRequestedAt: { $exists: false },
+    }, { $set: { accountDeletionRequestedAt: new Date() } });
   }
 };
 
@@ -445,7 +457,7 @@ export const sweepAccountDeletions = async (): Promise<void> => {
     // Fresh billing preflights are excluded. Existing receipts need no recovery.
     const stranded = await User.aggregate<IUser>([
       { $match: { accountDeletionRequestedAt: { $lt: new Date(Date.now() - 300_000) },
-        role: { $ne: 'admin' }, isBot: { $ne: true } } },
+        isBot: { $ne: true }, ...MAY_BE_DELETED } },
       { $sort: { accountDeletionRequestedAt: 1, _id: 1 } },
       { $lookup: { from: AccountDeletion.collection.name, localField: '_id',
         foreignField: '_id', as: 'cleanupReceipt' } },
@@ -474,6 +486,7 @@ export const sweepAccountDeletions = async (): Promise<void> => {
     const rotation = await AccountDeletion.find({ _id: { $nin: due.map((receipt) => receipt._id) } })
       .sort({ lastSweptAt: 1, _id: 1 }).limit(ACCOUNT_DELETION_SWEEP_BATCH - due.length).select('_id').lean();
     const receipts = [...due, ...rotation];
+    const leavers: typeof receipts = [];
     for (const receipt of receipts) {
       // Renew between receipts. If this worker lost its lease, stop starting
       // work; expiry recovers a crashed worker and deletes remain idempotent.
@@ -527,8 +540,21 @@ export const sweepAccountDeletions = async (): Promise<void> => {
         // The pod offers run in their own pass, below.
       ];
       let failed = false;
-      let soloPodsFailed = false;
-      for (const step of steps) {
+      // Whoever writes a receipt has marked the account first, or removed it,
+      // and a mark stays once the receipt is there. So an account that is here
+      // with no mark isn't being deleted, and nothing of it is touched.
+      let leaving = false;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        leaving = !await User.exists({ _id: userId, accountDeletionRequestedAt: { $exists: false } });
+      } catch (error) {
+        errors.push(error);
+        failed = true;
+      }
+      if (leaving) leavers.push(receipt);
+      // A receipt passed over moves its deadline too, so it holds no due slot.
+      let soloPodsFailed = !leaving;
+      for (const step of leaving ? steps : []) {
         try {
           // eslint-disable-next-line no-await-in-loop
           await step();
@@ -585,11 +611,11 @@ export const sweepAccountDeletions = async (): Promise<void> => {
         bound.done.then(() => ({ spent: true })),
       ]);
     };
-    let offerOrder: Array<{ _id: Types.ObjectId }> = receipts;
+    let offerOrder: Array<{ _id: Types.ObjectId }> = leavers;
     try {
-      const read = await beforeSpent(AccountDeletion.find({ _id: { $in: receipts.map((receipt) => receipt._id) } })
+      const read = await beforeSpent(AccountDeletion.find({ _id: { $in: leavers.map((receipt) => receipt._id) } })
         .sort({ podOffersTriedAt: 1, _id: 1 }).select('_id').lean().exec() as Promise<Array<{ _id: Types.ObjectId }>>);
-      offerOrder = read.spent ? [] : read.value || receipts;
+      offerOrder = read.spent ? [] : read.value || leavers;
     } catch (error) {
       console.error('[account-deletion] reading the pod offer order failed; this round offers in cleanup order:',
         (error as Error)?.message);

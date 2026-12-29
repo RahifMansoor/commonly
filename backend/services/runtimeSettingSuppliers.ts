@@ -50,18 +50,29 @@ const withRecord = (config: Config, suppliedBy: SuppliedSetting[]): Config => {
 
 const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session/i;
 
-/** The values in a setting that its own names mark as secret, in a header, a variable, an argument or an address. */
-const secretsIn = (value: unknown, name = ''): string[] => {
+// A number (MAX_TOKENS), a switch (USE_AUTH) or a mode word (AUTH_MODE) is no
+// secret, whatever its name says.
+const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|[a-z_]{1,12}|api-key)?$/i;
+
+/**
+ * The values in a setting that its own names mark as secret, in a header, a
+ * variable, an argument or an address, each together with where it is. An
+ * argument's place is its flag, so adding another one doesn't move it.
+ */
+const secretsIn = (value: unknown, path: string[] = []): string[] => {
   if (typeof value === 'string') {
-    if (SECRET_NAME.test(name)) return value ? [value] : [];
-    return Array.from(value.matchAll(/([^\s=&?]+)=([^\s&]+)/g))
-      .filter((found) => SECRET_NAME.test(found[1])).map((found) => found[2]);
+    const found = SECRET_NAME.test(path[path.length - 1] || '')
+      ? [[...path, value]]
+      : Array.from(value.matchAll(/([^\s=&?]+)=([^\s&]+)/g))
+        .filter(([, name]) => SECRET_NAME.test(name)).map(([, name, secret]) => [...path, name, secret]);
+    return found.filter((at) => !PLAIN_VALUE.test(at[at.length - 1])).map((at) => JSON.stringify(at));
   }
   if (Array.isArray(value)) {
     // `--api-key`, then the key.
-    return value.flatMap((part, at) => secretsIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? String(value[at - 1]) : ''));
+    return value.flatMap((part, at) => (
+      secretsIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? [...path, String(value[at - 1])] : path)));
   }
-  return Object.entries(asObject(value)).flatMap(([key, part]) => secretsIn(part, key));
+  return Object.entries(asObject(value)).flatMap(([key, part]) => secretsIn(part, [...path, key]));
 };
 
 const addressIn = (value: unknown): string => {
@@ -71,20 +82,20 @@ const addressIn = (value: unknown): string => {
 
 /**
  * Whether a saved setting still holds what its first supplier put in: any of
- * the secrets in it, or, when it never had one, its address. Changing another
- * field doesn't make their key the writer's.
+ * the secrets in it, still in its place, or, when it never had one, its
+ * address. Changing another field doesn't make their key the writer's.
  */
 const stillTheirs = (before: unknown, after: unknown): boolean => {
   if (isDeepStrictEqual(before, after)) return true;
   if (typeof before === 'string' || typeof after === 'string') return false;
-  const text = JSON.stringify(after);
-  const holds = (secret: unknown): boolean => text.includes(JSON.stringify(String(secret)).slice(1, -1));
   const secrets = secretsIn(before);
-  if (secrets.length) return secrets.some(holds);
-  if (secretsIn(after).length) return false;
+  const now = new Set(secretsIn(after));
+  if (secrets.length) return secrets.some((secret) => now.has(secret));
+  if (now.size) return false;
   const address = addressIn(before);
   if (address !== addressIn({})) return address === addressIn(after);
-  return Object.values(asObject(asObject(before).env)).some(holds);
+  const env = asObject(asObject(after).env);
+  return Object.entries(asObject(asObject(before).env)).some(([name, value]) => value === env[name]);
 };
 
 /**

@@ -71,8 +71,13 @@ describe('keys a departed person put in an agent\'s settings', () => {
     return res;
   };
   const read = async (row) => (await AgentInstallation.findById(row._id).lean()).config;
-  const leave = async () => {
+  const deleteAccount = async () => {
+    // An admin gives up the role before deleting their account.
+    await User.updateOne({ _id: gone._id }, { $set: { role: 'user' } });
     await deleteOwnAccount(String(gone._id), '', PASSWORD);
+  };
+  const leave = async () => {
+    await deleteAccount();
     await sweepAccountDeletions();
     await sweepAccountDeletions();
   };
@@ -116,6 +121,35 @@ describe('keys a departed person put in an agent\'s settings', () => {
     await leave();
     expect((await read(row)).environment.mcp).toEqual([]);
     expect(mockLines.map((line) => line.action)).toEqual(['agent-keys-ended']);
+  });
+
+  it('stay once the owner replaced the key, with the plain settings beside it left as they were', async () => {
+    const row = await seat(other._id);
+    const tool = (key) => ({ ...MCP, env: { API_KEY: key, MAX_TOKENS: '4096', AUTH_MODE: 'token', USE_AUTH: '1' } });
+    await save(gone, { environment: { mcp: [tool('their-key')] } });
+    expect((await save(other, { environment: { mcp: [tool('makers-key')] } })).status).toBe(200);
+    await leave();
+    expect((await read(row)).environment.mcp).toEqual([tool('makers-key')]);
+    expect(mockLines).toEqual([]);
+  });
+
+  it('get no line when the owner replaces them before a later round could take them out', async () => {
+    const row = await seat(other._id);
+    await save(gone, { runtime: { webhookUrl: HOOK, webhookSecret: 'their-secret' } });
+    await deleteAccount();
+    const write = AgentInstallation.updateOne.bind(AgentInstallation);
+    const removal = jest.spyOn(AgentInstallation, 'updateOne').mockImplementation((filter, ...rest) => {
+      if (filter && 'updatedAt' in filter) throw new Error('db blip');
+      return write(filter, ...rest);
+    });
+    await expect(sweepAccountDeletions()).rejects.toThrow();
+    removal.mockRestore();
+    const own = { webhookUrl: 'https://owner.example.com/hook', webhookSecret: 'makers-secret' };
+    expect((await save(other, { runtime: own })).status).toBe(200);
+    await sweepAccountDeletions();
+    expect((await read(row)).runtime).toMatchObject(own);
+    expect(mockLines).toEqual([]);
+    expect(await AccountDeletion.findById(gone._id).lean()).not.toHaveProperty('connectionsToAnnounce');
   });
 
   it('go from a DM\'s copy too, with no line in it', async () => {
@@ -170,6 +204,7 @@ describe('keys a departed person put in an agent\'s settings', () => {
     const row = await seat(other._id);
     await save(gone, { runtime: { webhookUrl: HOOK } });
     await AccountDeletion.create({ _id: gone._id });
+    await User.deleteOne({ _id: gone._id });
     await sweepAccountDeletions();
     expect((await read(row)).runtime.webhookUrl).toBe(HOOK);
   });

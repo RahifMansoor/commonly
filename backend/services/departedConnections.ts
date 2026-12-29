@@ -13,7 +13,8 @@ import { findHostedMcpEntry, HOSTED_MCP_ENTRIES } from '../integrations/hostedMc
 import { clearProviderKey, findProviderKeysOfOwner } from '../repositories/agentProviderKeyRepository';
 import { findGithubGigBindingsOf, removeGithubGigBinding } from '../repositories/githubGigBindingRepository';
 import {
-  announceLater, removeTheirSettings, removeUnrecordedSettings, rowsWithTheirSettings, rowsWithUnrecordedSettings,
+  announceLater, removeTheirSettings, removeUnrecordedSettings, rowsIfOnlyTheyInstalled, rowsWithTheirSettings,
+  rowsWithUnrecordedSettings,
 } from './departedAgentSettings';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -98,7 +99,7 @@ const deleteChannelRow: DeleteRow = async (connection, userId) => {
   await Integration.deleteOne(ownRow(connection, userId));
 };
 
-interface GithubRow { createdBy?: unknown; installationId?: string; config?: { installationId?: string; owner?: string; repo?: string } }
+interface GithubRow { installationId?: string; config?: { installationId?: string; owner?: string; repo?: string } }
 type GigBinding = Awaited<ReturnType<typeof findGithubGigBindingsOf>>[number];
 
 const appInstallationOf = (row: { installationId?: string; config?: { installationId?: string } }): string => (
@@ -111,7 +112,10 @@ const isRepoOf = (row: GithubRow, binding: GigBinding): boolean => (
 /**
  * GitHub activity posted into a pod through a connection of theirs, or bound
  * by them. One another person's live connection carries as well isn't here: it
- * runs on theirs.
+ * runs on theirs. A binding doesn't say which connection it was made through,
+ * so one somebody else made counts as carried by any other person's connection
+ * on the same installation, and one of theirs only by a connection to its
+ * repository.
  */
 const gigBindingsThatGo = async (
   userId: string, of: { installationIds: string[]; createdBy?: string },
@@ -120,9 +124,9 @@ const gigBindingsThatGo = async (
   if (!found.length) return [];
   const others = await Integration.find({
     type: 'github-app', isActive: { $ne: false }, status: 'connected', revokedAt: null, createdBy: { $ne: userId },
-  }).select('createdBy installationId config.installationId config.owner config.repo').lean() as GithubRow[];
+  }).select('installationId config.installationId config.owner config.repo').lean() as GithubRow[];
   return found.filter((binding) => !others.some((row) => appInstallationOf(row) === binding.installationId
-    && (!row.config?.repo || isRepoOf(row, binding) || String(row.createdBy) === String(binding.createdBy))));
+    && (String(binding.createdBy) !== userId || !row.config?.repo || isRepoOf(row, binding))));
 };
 
 const endGigBindings = async (userId: string, of: { installationIds: string[]; createdBy?: string }): Promise<void> => {
@@ -354,6 +358,17 @@ const OWNER_MAIL: Partial<Record<EndedAction, { subject: (label: string) => stri
   },
 };
 
+/** Marks who is about to be emailed. False when an earlier round already did. */
+const markTold = async (
+  userId: string, connectionId: string, mark: 'ownerToldAt' | 'adminsToldAt',
+): Promise<boolean> => {
+  const marked = await AccountDeletion.updateOne(
+    { _id: userId, connectionsToAnnounce: { $elemMatch: { connectionId, [mark]: null } } },
+    { $set: { [`connectionsToAnnounce.$.${mark}`]: new Date() } },
+  );
+  return marked.modifiedCount > 0;
+};
+
 /**
  * One email to the connector's owner about everything on it that stopped. It's
  * marked as told before it goes out, so a round that stops right after sending
@@ -376,11 +391,7 @@ const tellOwner = async (
   if (entry.ownerToldAt) return ownerId;
   const label = labelOf(entry);
   const lines = parts.map(({ line }) => line(label));
-  const marked = await AccountDeletion.updateOne(
-    { _id: userId, connectionsToAnnounce: { $elemMatch: { connectionId: entry.connectionId, ownerToldAt: null } } },
-    { $set: { 'connectionsToAnnounce.$.ownerToldAt': new Date() } },
-  );
-  if (!marked.modifiedCount) return ownerId;
+  if (!await markTold(userId, entry.connectionId, 'ownerToldAt')) return ownerId;
   try {
     // eslint-disable-next-line global-require, @typescript-eslint/no-require-imports
     await require('./emailService').sendEmail({
@@ -425,7 +436,11 @@ const whatEnded = async (entry: IConnectionToAnnounce, userId: string): Promise<
   if (entry.type === 'app-install') return [{ action: 'app-install-ended', label: await appName(entry.connectionId) }];
   if (entry.type === 'agent-settings') {
     const label = await agentLabel(entry.connectionId);
-    return (entry.settings || []).map((what) => ({
+    // One with a webhook now gets its events, whoever's the earlier one was.
+    const hasWebhook = await AgentInstallation.exists({
+      _id: entry.connectionId, 'config.runtime.webhookUrl': { $type: 'string', $ne: '' },
+    });
+    return (entry.settings || []).filter((what) => what !== 'webhook' || !hasWebhook).map((what) => ({
       action: what === 'webhook' ? 'agent-webhook-ended' as const : 'agent-keys-ended' as const, label,
     }));
   }
@@ -452,7 +467,8 @@ const whatEnded = async (entry: IConnectionToAnnounce, userId: string): Promise<
 
 /**
  * The pods that stay get one line for each thing that ended, and the site's
- * admins one email when it was a site-wide feed. The owner of a connector that
+ * admins one email when it was a site-wide feed, marked before it goes out so
+ * it's never sent twice. The owner of a connector that
  * had something of theirs on it gets one too, and not the admins' one as well.
  * It works from the saved list, so it doesn't matter whether the row is still
  * there. An entry comes off once everyone was told; a round that stops before
@@ -474,10 +490,11 @@ const announceEnded = async (entry: IConnectionToAnnounce, userId: string, since
   }
   // The owner's email can be retried, so it goes before the admins' one.
   const toldOwner = await tellOwner(entry, ended, userId, since);
-  if (entry.siteWide && ended.some(({ action }) => action === 'connection-ended')) {
-    await tellAdmins(labelOf(entry), `that connected ${labelOf(entry)}`);
-  } else if (entry.siteWide && ended.some(({ action }) => action === 'feed-token-ended')) {
-    await tellAdmins(labelOf(entry), 'that saved its access token', toldOwner);
+  const feedEnded = entry.siteWide
+    && ended.find(({ action }) => action === 'connection-ended' || action === 'feed-token-ended');
+  if (feedEnded && await markTold(userId, connectionId, 'adminsToldAt')) {
+    await tellAdmins(labelOf(entry), feedEnded.action === 'connection-ended'
+      ? `that connected ${labelOf(entry)}` : 'that saved its access token', toldOwner);
   }
   await AccountDeletion.updateOne({ _id: userId }, { $pull: { connectionsToAnnounce: { connectionId } } });
 };
@@ -686,22 +703,31 @@ export const removeOwnedProviderKeys = async (userId: string): Promise<void> => 
 
 /**
  * The user tokens they made for agents, which would sign in as the agent. A
- * token from before its maker was recorded counts as the agent owner's. An app
+ * token from before its maker was recorded counts as theirs when they own the
+ * agent and are its only installer, and otherwise stays. An app
  * they own stays installed and listed, but its events no longer go to the
  * address they gave. The agents, the apps and other people's tokens stay.
  */
 export const removeTokensTheyMade = async (userId: string): Promise<void> => {
   if (!await AccountDeletion.exists({ _id: userId, connectionsDue: true })) return;
-  await User.updateMany({
-    isBot: true,
-    $and: [
-      { $or: [{ apiTokenHash: { $type: 'string' } }, { apiToken: { $type: 'string' } }] },
-      { $or: [{ apiTokenIssuedBy: userId }, { apiTokenIssuedBy: null, 'botMetadata.ownerUserId': userId }] },
-    ],
-  }, {
+  const agentWithToken = { isBot: true, $or: [{ apiTokenHash: { $type: 'string' as const } }, { apiToken: { $type: 'string' as const } }] };
+  const withoutToken = {
     $unset: {
       apiToken: 1, apiTokenHash: 1, apiTokenLast4: 1, apiTokenCreatedAt: 1, apiTokenScopes: 1, apiTokenIssuedBy: 1, apiTokenScopesRev: 1,
     },
-  });
+  };
+  await User.updateMany({ ...agentWithToken, apiTokenIssuedBy: userId }, withoutToken);
+  const unrecorded = await User.find({ ...agentWithToken, apiTokenIssuedBy: null, 'botMetadata.ownerUserId': userId })
+    .select('botMetadata.agentName botMetadata.instanceId').lean() as Array<{
+      _id: Types.ObjectId; botMetadata?: { agentName?: string; instanceId?: string };
+    }>;
+  for (const { _id, botMetadata } of unrecorded) {
+    const instanceId = String(botMetadata?.instanceId || 'default').toLowerCase();
+    // eslint-disable-next-line no-await-in-loop
+    if (botMetadata?.agentName && (await rowsIfOnlyTheyInstalled(botMetadata.agentName, instanceId, userId)).length) {
+      // eslint-disable-next-line no-await-in-loop
+      await User.updateOne({ _id, apiTokenIssuedBy: null }, withoutToken);
+    }
+  }
   await App.updateMany({ ownerId: userId, webhookUrl: { $ne: '' } }, { $set: { webhookUrl: '' } });
 };

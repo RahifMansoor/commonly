@@ -41,6 +41,7 @@ jest.mock('../../services/adminUserMutationService', () => ({
   AdminUserMutationError: class extends Error {},
 }));
 
+const axios = require('axios');
 const express = require('express');
 const request = require('supertest');
 const mongoose = require('mongoose');
@@ -53,6 +54,7 @@ const RoomGrant = require('../../models/RoomGrant');
 const AgentEvent = require('../../models/AgentEvent');
 const App = require('../../models/App');
 const AppInstallation = require('../../models/AppInstallation');
+const { AgentInstallation } = require('../../models/AgentRegistry');
 const AgentProviderKey = require('../../models/AgentProviderKey');
 const InstallableInstallation = require('../../models/InstallableInstallation');
 const AccountDeletion = require('../../models/AccountDeletion');
@@ -99,6 +101,16 @@ const LEAVE = {
   },
 };
 const leave = LEAVE['their own request'];
+/** The receipt's writes, stopped once `when` says so, as if the worker died there. */
+const stopOnce = (when) => {
+  const write = AccountDeletion.updateOne.bind(AccountDeletion);
+  const seen = { stopped: false };
+  jest.spyOn(AccountDeletion, 'updateOne').mockImplementation((...args) => {
+    if (!seen.stopped && when()) { seen.stopped = true; throw new Error('stopped'); }
+    return write(...args);
+  });
+  return seen;
+};
 
 const secretFor = (integrationId, kind = 'slack-bot-token') => ConnectorSecret.create({
   integrationId, kind, provider: 'test', ciphertext: 'c', iv: 'i', tag: 't', keyId: 'k',
@@ -177,6 +189,12 @@ describe('an account deletion ends the person\'s connections and provider keys',
     createdBy,
     ...extra,
   });
+
+  // The receipt a deletion wrote before any of this ended with it.
+  const deletedEarlier = async () => {
+    await AccountDeletion.create({ _id: gone });
+    await User.deleteOne({ _id: gone });
+  };
 
   it('has a removal for every connection type the model allows', () => {
     expect(TYPES.length).toBeGreaterThan(0);
@@ -355,18 +373,13 @@ describe('an account deletion ends the person\'s connections and provider keys',
     await connect('slack', gone);
     await connect('slack', gone);
     await leave(gone);
-    const write = AccountDeletion.updateOne.bind(AccountDeletion);
-    let stopped = false;
-    jest.spyOn(AccountDeletion, 'updateOne').mockImplementation((...args) => {
-      if (mockLines.length === 1 && !stopped) { stopped = true; throw new Error('stopped'); }
-      return write(...args);
-    });
+    const seen = stopOnce(() => mockLines.length === 1);
 
     await expect(sweepAccountDeletions()).rejects.toThrow();
     await sweepAccountDeletions();
     await sweepAccountDeletions();
 
-    expect(stopped).toBe(true);
+    expect(seen.stopped).toBe(true);
     expect(mockLines).toHaveLength(2);
   });
 
@@ -490,17 +503,81 @@ describe('an account deletion ends the person\'s connections and provider keys',
       expect(mockSendEmail).toHaveBeenCalledTimes(1);
     });
 
-    it('leaves a feed running, with no notice, when only its refresh token was theirs', async () => {
+    describe('on an X feed, when only an access token is saved over a whole sign-in', () => {
+      const X_ENV = { X_OAUTH_CLIENT_ID: process.env.X_OAUTH_CLIENT_ID, X_OAUTH_CLIENT_SECRET: process.env.X_OAUTH_CLIENT_SECRET };
+      beforeEach(() => {
+        process.env.X_OAUTH_CLIENT_ID = 'test-client';
+        delete process.env.X_OAUTH_CLIENT_SECRET;
+        // X gives a new pair for any refresh token, and an empty timeline.
+        jest.spyOn(axios, 'post').mockResolvedValue({ data: { access_token: 'refreshed-token', refresh_token: 'refreshed-refresh', expires_in: 7200 } });
+        jest.spyOn(axios, 'get').mockResolvedValue({ data: { data: [] } });
+      });
+      afterEach(() => {
+        for (const [name, value] of Object.entries(X_ENV)) {
+          if (value === undefined) delete process.env[name]; else process.env[name] = value;
+        }
+      });
+      const saveBoth = (connection, userId, whose) => call(integrationRoutes, 'patch', '/:id', {
+        params: { id: String(connection._id) },
+        user: { id: String(userId) },
+        body: { config: { accessToken: `${whose}-token`, refreshToken: `${whose}-refresh`, agentAccessEnabled: true } },
+      });
+      const expired = (connection) => Integration.updateOne({ _id: connection._id },
+        { $set: { 'config.tokenExpiresAt': new Date(Date.now() - 1000) } });
+      const kinds = async (connection) => (await ConnectorSecret.find({ integrationId: connection._id }).lean()).map((row) => row.kind);
+
+      it.each([
+        ['them, the feed runs on their token until they leave', true],
+        ['its maker, the feed stays on the maker\'s token after they leave', false],
+      ])('by %s', async (_, byThem) => {
+        const connection = await theirs('x');
+        await saveBoth(connection, byThem ? other._id : gone, 'first');
+        await expired(connection);
+        await save(connection, byThem ? gone : other._id, 'second-token');
+        const { config: saved } = await read(connection);
+        expect(saved.feedRefreshTokenRef).toBeUndefined();
+        expect(saved.tokenExpiresAt).toBeNull();
+        expect(await kinds(connection)).toEqual(['x-feed-access-token']);
+
+        await syncExternalFeeds();
+        expect(axios.get.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual(['Bearer second-token']);
+        expect(axios.post).not.toHaveBeenCalled();
+        expect(await readSecret((await read(connection)).config.feedAccessTokenRef)).toBe('second-token');
+
+        await leave(gone);
+        await sweepAccountDeletions();
+        const { config } = await read(connection);
+        if (byThem) {
+          expect(config.feedAccessTokenRef).toBeUndefined();
+          expect(mockLines).toHaveLength(1);
+        } else {
+          expect(await readSecret(config.feedAccessTokenRef)).toBe('second-token');
+          expect(mockLines).toEqual([]);
+        }
+      });
+
+      it('keeps the refresh token when the save leaves the access token blank', async () => {
+        const connection = await theirs('x');
+        await saveBoth(connection, other._id, 'first');
+        await save(connection, gone, '  ');
+        expect((await read(connection)).config.feedRefreshTokenRef).toBeTruthy();
+        expect(await kinds(connection)).toHaveLength(2);
+      });
+    });
+
+    it('leaves a feed running, with no notice, once its maker saved an access token over theirs', async () => {
       const connection = await theirs('x');
       await call(integrationRoutes, 'patch', '/:id', {
         params: { id: String(connection._id) }, user: { id: String(gone) }, body: { config: { accessToken: 'their-token', refreshToken: 'their-refresh' } },
       });
       await save(connection, other._id, 'makers-token');
+      // Their refresh token went with the save.
+      expect(await ConnectorSecret.countDocuments({ integrationId: connection._id, suppliedBy: gone })).toBe(0);
+      expect((await read(connection)).config.feedRefreshTokenRef).toBeUndefined();
       await leave(gone);
       await sweepAccountDeletions();
       const { config } = await read(connection);
       expect(await readSecret(config.feedAccessTokenRef)).toBe('makers-token');
-      expect(config.feedRefreshTokenRef).toBeUndefined();
       expect(config.agentAccessEnabled).toBe(true);
       expect(mockLines).toEqual([]);
       expect(mockSendEmail).not.toHaveBeenCalled();
@@ -569,7 +646,7 @@ describe('an account deletion ends the person\'s connections and provider keys',
     it('stays when the account was deleted before tokens went with it', async () => {
       const connection = await theirs('groupme');
       await save(connection, gone, 'their-token');
-      await AccountDeletion.create({ _id: gone });
+      await deletedEarlier();
       await sweepAccountDeletions();
       expect(await readSecret((await read(connection)).config.accessTokenRef)).toBe('their-token');
       expect(mockLines).toEqual([]);
@@ -645,15 +722,10 @@ describe('an account deletion ends the person\'s connections and provider keys',
     it('doesn\'t mail the owner again when the round stops right after the mail', async () => {
       await setUp();
       await leave(gone);
-      const write = AccountDeletion.updateOne.bind(AccountDeletion);
-      let stopped = false;
-      jest.spyOn(AccountDeletion, 'updateOne').mockImplementation((...args) => {
-        if (mockSendEmail.mock.calls.length && !stopped) { stopped = true; throw new Error('stopped'); }
-        return write(...args);
-      });
+      const seen = stopOnce(() => mockSendEmail.mock.calls.length > 0);
       await expect(sweepAccountDeletions()).rejects.toThrow();
       await sweepAccountDeletions();
-      expect(stopped).toBe(true);
+      expect(seen.stopped).toBe(true);
       expect(mockSendEmail).toHaveBeenCalledTimes(1);
       expect(await AccountDeletion.findById(gone).lean()).not.toHaveProperty('connectionsToAnnounce');
     });
@@ -706,13 +778,17 @@ describe('an account deletion ends the person\'s connections and provider keys',
 
     it('still works when the account was deleted before ingest tokens went with it', async () => {
       const { theirs } = await setUp();
-      await AccountDeletion.create({ _id: gone });
+      await deletedEarlier();
       await sweepAccountDeletions();
       expect((await push(theirs)).status).toBe(200);
     });
   });
 
   it('refuses the user token they made for an agent, and keeps one someone else made', async () => {
+    const elsewhere = await Pod.create({ name: 'Elsewhere', type: 'chat', createdBy: other._id, members: [other._id] });
+    const install = (agentName, installedBy, podId) => AgentInstallation.create({
+      agentName, instanceId: 'default', podId, version: '1', installedBy, status: 'active',
+    });
     const agent = async (name, issuedBy, ownerUserId) => {
       const bot = await User.create({
         username: name, email: `${name}@agents.example.com`, password: PASSWORD, isBot: true, botMetadata: { agentName: name, ownerUserId: String(ownerUserId) },
@@ -723,13 +799,19 @@ describe('an account deletion ends the person\'s connections and provider keys',
     const signIn = async (token) => (await request(http).get('/signed-in').set('Authorization', `Bearer ${token}`)).status;
     const made = await agent('made-by-them', gone, other._id);
     const unrecorded = await agent('theirs-from-before', undefined, gone);
+    await install('theirs-from-before', gone, pod._id);
+    // Someone else installed this one too, so whoever made its token isn't known.
+    const shared = await agent('shared-from-before', undefined, gone);
+    await install('shared-from-before', gone, pod._id);
+    await install('shared-from-before', other._id, elsewhere._id);
     const kept = await agent('made-by-other', other._id, gone);
-    expect(await Promise.all([made, unrecorded, kept].map(signIn))).toEqual([200, 200, 200]);
+    await install('made-by-other', gone, pod._id);
+    expect(await Promise.all([made, unrecorded, shared, kept].map(signIn))).toEqual([200, 200, 200, 200]);
 
     await leave(gone);
     await sweepAccountDeletions();
 
-    expect(await Promise.all([made, unrecorded, kept].map(signIn))).toEqual([401, 401, 200]);
+    expect(await Promise.all([made, unrecorded, shared, kept].map(signIn))).toEqual([401, 401, 200, 200]);
   });
 
   it('refuses the token of an app they installed, and keeps one someone else installed', async () => {
@@ -809,15 +891,25 @@ describe('an account deletion ends the person\'s connections and provider keys',
 
     it('ends with the connection it ran on, whoever bound it, and the pod is told once', async () => {
       const mine = await connect('github-app', gone);
-      const theirs = await connect('github-app', other._id);
+      // On another installation, so it carries nothing of theirs.
+      await connect('github-app', other._id, { config: { ...PERSONAL['github-app'](other._id), installationId: '5151' } });
       await bind(mine.config.repo, other._id);
-      await bind(theirs.config.repo, other._id);
       await leave(gone);
       await sweepAccountDeletions();
       await sweepAccountDeletions();
       expect(await findGithubGigBinding(key(mine.config.repo))).toBeNull();
-      expect(await findGithubGigBinding(key(theirs.config.repo))).toBeTruthy();
       expect(mockLines.map((line) => line.content)).toEqual([lineFor('GitHub')]);
+    });
+
+    it('stays when somebody else bound it and another person\'s connection is on the same installation', async () => {
+      await connect('github-app', gone);
+      await connect('github-app', other._id);
+      // Bound by a third person, for a repository neither connection names.
+      await bind('third-repo', id());
+      await leave(gone);
+      await sweepAccountDeletions();
+      expect(await findGithubGigBinding(key('third-repo'))).toBeTruthy();
+      expect(mockLines).toEqual([]);
     });
 
     it('ends when they bound it and nobody\'s live connection carries it', async () => {
@@ -838,7 +930,7 @@ describe('an account deletion ends the person\'s connections and provider keys',
 
     it('stays when the account was deleted before activity went with it', async () => {
       await bind('orphan', gone);
-      await AccountDeletion.create({ _id: gone });
+      await deletedEarlier();
       await sweepAccountDeletions();
       expect(await findGithubGigBinding(key('orphan'))).toBeTruthy();
     });
@@ -952,7 +1044,7 @@ describe('an account deletion ends the person\'s connections and provider keys',
 
     it('stays when the account was deleted before links went with it', async () => {
       const mine = await invite(gone);
-      await AccountDeletion.create({ _id: gone });
+      await deletedEarlier();
       await sweepAccountDeletions();
       expect((await PodInvite.findById(mine._id).lean()).revokedAt).toBeNull();
     });
@@ -993,6 +1085,18 @@ describe('an account deletion ends the person\'s connections and provider keys',
     expect(mail.to).toBe(admin.email);
     expect(mail.textBody).toContain(`site-wide ${CONNECTION_REMOVALS[type].label} feed has stopped`);
     expect(mail.textBody).not.toContain('their-handle');
+  });
+
+  it('doesn\'t mail the admins again when the round stops right after the mail', async () => {
+    await User.create({ username: 'admin-now', email: 'admin@example.com', password: 'Admin-person-123!', role: 'admin' });
+    await connect('x', gone, { config: { globalAgentAccess: true } });
+    await leave(gone);
+    const seen = stopOnce(() => mockSendEmail.mock.calls.length > 0);
+    await expect(sweepAccountDeletions()).rejects.toThrow();
+    await sweepAccountDeletions();
+    expect(seen.stopped).toBe(true);
+    expect(mockSendEmail).toHaveBeenCalledTimes(1);
+    expect(await AccountDeletion.findById(gone).lean()).not.toHaveProperty('connectionsToAnnounce');
   });
 
   it('deletes the provider keys they saved, and no one else\'s', async () => {

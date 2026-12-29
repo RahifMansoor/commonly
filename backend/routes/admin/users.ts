@@ -416,16 +416,20 @@ router.delete('/:userId', adminWriteLimiter, auth, adminAuth, async (req: any, r
       const claimedAt = new Date();
       const claimed = await User.updateOne(
         { _id: target._id, accountDeletionRequestedAt: { $exists: false } },
-        { $set: { accountDeletionRequestedAt: claimedAt } },
+        { $set: { accountDeletionRequestedAt: claimedAt, accountDeletionByAdmin: true } },
       );
       if (claimed.matchedCount !== 1) return changed();
+      const releaseClaim = () => User.updateOne(
+        { _id: target._id, accountDeletionRequestedAt: claimedAt },
+        { $unset: { accountDeletionRequestedAt: 1, accountDeletionByAdmin: 1 } },
+      );
       // Cancel the subscription before the receipt, as self-deletion does. Once the
       // row is gone nothing links the subscription to anyone, and it keeps
       // charging. A cancel that fails hands the person back with no receipt.
       try {
         await cancelSubscriptionForDeletion(String(target._id), target.billing);
       } catch (error) {
-        await User.updateOne({ _id: target._id, accountDeletionRequestedAt: claimedAt }, { $unset: { accountDeletionRequestedAt: 1 } });
+        await releaseClaim();
         console.warn('[admin] delete refused, subscription not cancelled:', (error as Error).message);
         return mutationResponse(502, {
           error: 'Could not cancel this user\'s subscription, so nothing was deleted. Try again shortly.',
@@ -434,23 +438,36 @@ router.delete('/:userId', adminWriteLimiter, auth, adminAuth, async (req: any, r
       }
       // The receipt goes before the row, so a crash from here on still reaches the
       // sweep, which also re-clears any id a late line brings back.
+      // soloPodsDue: the sweep deletes the pods nobody else used (F718), and
+      // memoryDue: then the memory of agents that only worked with them (F722).
+      // connectionsDue: every connection and provider key of theirs ends.
+      // The pods to check, and the connections whose pods will be told, go in
+      // the same write, so no receipt is without them and no membership or
+      // grant ends before they're saved.
+      let soloPodIds;
+      let connectionsToAnnounce;
       try {
-        // soloPodsDue: the sweep deletes the pods nobody else used (F718), and
-        // memoryDue: then the memory of agents that only worked with them (F722).
-        // connectionsDue: every connection and provider key of theirs ends.
-        // The pods to check, and the connections whose pods will be told, go in
-        // the same write, so no receipt is without them and no membership or
-        // grant ends before they're saved.
-        const soloPodIds = await candidatePodIdsOf(String(target._id));
-        const connectionsToAnnounce = await connectionsToAnnounceFor(String(target._id));
+        soloPodIds = await candidatePodIdsOf(String(target._id));
+        connectionsToAnnounce = await connectionsToAnnounceFor(String(target._id));
+      } catch (error) {
+        await releaseClaim();
+        throw error;
+      }
+      try {
         await AccountDeletion.updateOne({ _id: target._id },
           { $setOnInsert: {
             createdAt: new Date(), soloPodsDue: true, memoryDue: true, connectionsDue: true, soloPodIds, connectionsToAnnounce,
           } },
           { upsert: true });
       } catch (error) {
-        await User.updateOne({ _id: target._id, accountDeletionRequestedAt: claimedAt }, { $unset: { accountDeletionRequestedAt: 1 } });
-        throw error;
+        // The receipt decides. A deletion whose receipt was saved carries on, and
+        // one without it hands the person back. When even that can't be read the
+        // claim stays, and the sweep's recovery finishes the deletion.
+        const saved = await AccountDeletion.exists({ _id: target._id });
+        if (!saved) {
+          await releaseClaim();
+          throw error;
+        }
       }
       const deleted = await User.findOneAndDelete({ _id: target._id, accountDeletionRequestedAt: claimedAt });
       if (!deleted) return changed();

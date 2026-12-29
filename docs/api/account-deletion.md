@@ -55,7 +55,8 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   webhook address of an app they own (the app and others' installs of it stay);
   their pod invite links; and the webhook address, keys and tools they put in
   any agent's settings (`departedAgentSettings.ts`). GitHub activity they bound
-  stays when another person's live connection carries it. Site invitation codes
+  stays when another person's live connection carries it, and activity somebody
+  else bound stays while any other person's connection is on that installation. Site invitation codes
   an admin made stay.
 - **Whose a key is has to be on record.** A token on someone else's connector
   counts from when its supplier started being recorded
@@ -63,9 +64,13 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   agent's settings from when `config.suppliedBy` did
   (`runtimeSettingSuppliers.ts`; only the server writes it, and a copied row
   carries it). An edited setting keeps its first supplier while any secret they
-  put in it is still there, or, when it has no secret, while its address is.
-  One saved before that stays, unless the person leaving is the agent's only
-  installer: then it counts as theirs. Agent runtime keys with no
+  put in it is still in the same place, or, when it has no secret, while its
+  address is. Numbers, on/off values and one-word modes don't count as secrets,
+  whatever their names say. A setting saved before that stays, unless the person
+  leaving is the agent's only installer: then it counts as theirs. The same goes
+  for a user token with no maker on record (`apiTokenIssuedBy`) on an agent they
+  own. Saving an X access token on its own replaces the whole sign-in: the
+  earlier refresh token and expiry go with it. Agent runtime keys with no
   `AgentCredential` record also stay.
 - Which connections were on, and the pods each reached, is saved in the receipt
   (`connectionsToAnnounce`, ids and types only) before any membership or grant
@@ -80,7 +85,7 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   of their own that was already off ends with no line. The owner's email is
   marked before it's sent: a failed send is tried again for three days, and a
   worker that dies between the mark and the send leaves it unsent rather than
-  sent twice. Only receipts with
+  sent twice. The admins' email is marked the same way. Only receipts with
   `connectionsDue` do any of this, so earlier deletions stay as they are.
 - **Pods with nothing from anyone else are deleted (F718)**, usually their
   private workspace and their DMs with agents. What's protected is another
@@ -449,6 +454,18 @@ key before creating a receipt; it never cleans uploads before billing succeeds.
 Fresh claims are excluded. Failed recovered preflights retain their marker and
 rotate by claim time for another attempt. A retained human can finish deletion
 through a re-authenticated browser retry after cleanup succeeds.
+
+An admin's delete marks the account the same way, with `accountDeletionByAdmin`
+beside the claim. A failure before the receipt hands the person back. If saving
+the receipt reports an error, the receipt is read back: a deletion whose receipt
+was saved carries on, one without it hands the person back, and when it can't be
+read the claim stays for the recovery above. The recovery takes administrators
+only when that mark says another admin asked.
+
+The sweep works only for an account that is gone or marked. A receipt whose
+account is present and unmarked is passed over, and only its place in the queue
+moves.
+
 Each tick processes at most 100 receipts, ordered by the oldest attempt. Failed
 receipts also rotate to the back of the queue. One cleanup failure does not stop
 other receipts: the sweep reports their failures as an aggregate after the batch,
@@ -586,8 +603,7 @@ edges remain where a former member could rejoin:
   it, which happens during the request for a person deleting their own account
   but waits for the sweep after an admin delete, or after a close lapsed
   because the delete pass stopped for longer than a close lasts
-  (`POD_CLOSING_TTL_MS`). Deleting an account doesn't revoke the links its
-  owner made, and an agent left in the pod is still a member who can make one
+  (`POD_CLOSING_TTL_MS`). The sweep ends the links the person made, and an agent left in the pod is still a member who can make one
   while the pod isn't closed;
 - an invite link redeemed after something other than a join moved the pod's
   version, such as an agent attached to it. That opens the pod (see Opening
@@ -627,9 +643,9 @@ covers a marker written after the admin read its target. A stale marker still
 refuses until the self-deletion recovery path resolves it.
 
 If admin hard delete wins first, the self-deletion claim matches no user and
-returns 409 before Stripe or receipt creation. The pre-existing administrative
-hard-delete behavior still removes only the human row and does not clean uploads
-or credentials; this change does not claim to fix that broader lifecycle. A
+returns 409 before Stripe or receipt creation. The admin
+delete removes the human row after its receipt is saved, and the sweep does the
+rest of the cleanup from that receipt. A
 billing-preflight failure after a refused admin delete leaves the human and their
 uploads/credentials intact, releases only its own claim and allows a fresh
 reauthenticated retry. Hosted-connection refusal and unknown-write lock retention

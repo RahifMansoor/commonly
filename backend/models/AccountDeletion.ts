@@ -28,6 +28,8 @@ export interface IConnectionToAnnounce {
   ingestTokens?: boolean;
   // Written just before the owner's email goes out, so it's never sent twice.
   ownerToldAt?: Date;
+  // The same for the admins' email about a site-wide feed.
+  adminsToldAt?: Date;
 }
 
 // Minimal durable deletion intent. Retain the opaque identity after User is
@@ -114,6 +116,7 @@ const schema = new Schema<IAccountDeletion>({
       settings: { type: [String], default: undefined },
       ingestTokens: { type: Boolean },
       ownerToldAt: { type: Date },
+      adminsToldAt: { type: Date },
     }, { _id: false })],
     default: undefined,
   },

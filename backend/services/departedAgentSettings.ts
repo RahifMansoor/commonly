@@ -3,7 +3,8 @@ import AccountDeletion, { type IConnectionToAnnounce } from '../models/AccountDe
 import Pod from '../models/Pod';
 import User from '../models/User';
 import { DM_POD_TYPES_GUARD } from './agentIdentityService';
-import { IDENTITY_COLLATION, installationIdentityFilter } from './agentInstallationIdentity';
+import { IDENTITY_COLLATION, installationIdentityFilterForNames } from './agentInstallationIdentity';
+import { identityNames } from './agentNames';
 import { withoutSettings } from './runtimeSettingSuppliers';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -64,10 +65,19 @@ const strip = async (row: Row, userId: string, isTheirs: (by?: string) => boolea
   const dropped = parts.filter((part) => config[part] === undefined);
   // Only while the row is as it was read: a save in between is kept, and the
   // next round reads the row again.
-  const written = await AgentInstallation.updateOne({ _id: row._id, updatedAt: row.updatedAt ?? null }, {
-    ...(kept.length ? { $set: Object.fromEntries(kept.map((part) => [`config.${part}`, config[part]])) } : {}),
-    ...(dropped.length ? { $unset: Object.fromEntries(dropped.map((part) => [`config.${part}`, 1])) } : {}),
-  });
+  let written: { matchedCount: number };
+  try {
+    written = await AgentInstallation.updateOne({ _id: row._id, updatedAt: row.updatedAt ?? null }, {
+      ...(kept.length ? { $set: Object.fromEntries(kept.map((part) => [`config.${part}`, config[part]])) } : {}),
+      ...(dropped.length ? { $unset: Object.fromEntries(dropped.map((part) => [`config.${part}`, 1])) } : {}),
+    });
+  } catch (error) {
+    // Still in place, so there's nothing to say yet: the round that takes them
+    // out lists the pod again.
+    const now = tell ? await AgentInstallation.findById(row._id).lean() as Row | null : null;
+    if (now && withoutSettings(now.config, isTheirs).ended.length) await dontAnnounce(userId, rowId);
+    throw error;
+  }
   if (written.matchedCount) return;
   if (tell) await dontAnnounce(userId, rowId);
   throw Object.assign(new Error('the settings changed meanwhile'), { name: 'SettingsChanged' });
@@ -87,10 +97,28 @@ const identityOf = (row: Row) => ({
 });
 
 /**
+ * Every row of an agent they are the only installer of, and none of any other
+ * agent. An installer is whoever a pod row names, uninstalled rows included; a
+ * DM's row, one a mention made and one an agent made name none. One whose
+ * account is gone still counts as someone else.
+ */
+export const rowsIfOnlyTheyInstalled = async (agentName: string, instanceId: string, userId: string): Promise<Row[]> => {
+  const rows = await AgentInstallation.find(installationIdentityFilterForNames(identityNames(agentName), instanceId))
+    .collation(IDENTITY_COLLATION).lean() as Row[];
+  const inDm = await inDmPods(rows.map((row) => row.podId));
+  const installers = rows.filter((row) => !row.config?.autoJoinSource && !inDm(row.podId))
+    .flatMap((row) => row.installedBy || []);
+  if (!installers.some((installer) => String(installer) === userId)) return [];
+  const others = installers.filter((installer) => String(installer) !== userId);
+  const bots = await User.find({ _id: { $in: others }, isBot: true }).select('_id').lean();
+  const isBot = new Set(bots.map((bot) => String(bot._id)));
+  return others.every((installer) => isBot.has(String(installer))) ? rows : [];
+};
+
+/**
  * Rows of agents only they ever installed that hold a setting nobody is
  * recorded for, which was saved before the record existed. On such an agent it
- * counts as theirs. An installer is whoever a pod row names, uninstalled rows
- * included; a DM's row, one a mention made and one the agent made name none.
+ * counts as theirs.
  */
 export const rowsWithUnrecordedSettings = async (userId: string): Promise<Row[]> => {
   const theirs = await AgentInstallation.find({ installedBy: userId })
@@ -98,24 +126,14 @@ export const rowsWithUnrecordedSettings = async (userId: string): Promise<Row[]>
   const inDm = await inDmPods(theirs.map((row) => row.podId));
   const identities = new Map(theirs.filter((row) => !row.config?.autoJoinSource && !inDm(row.podId))
     .map((row) => [JSON.stringify(identityOf(row)), identityOf(row)]));
-  const found: Row[] = [];
+  const found = new Map<string, Row>();
   for (const { agentName, instanceId } of identities.values()) {
     // eslint-disable-next-line no-await-in-loop
-    const rows = await AgentInstallation.find(installationIdentityFilter(agentName, instanceId))
-      .collation(IDENTITY_COLLATION).lean() as Row[];
-    const held = rows.filter((row) => withoutSettings(row.config, (by) => !by).ended.length);
-    if (!held.length) continue; // eslint-disable-line no-continue
-    // eslint-disable-next-line no-await-in-loop
-    const dm = await inDmPods(rows.map((row) => row.podId));
-    const others = rows.filter((row) => String(row.installedBy) !== userId && !row.config?.autoJoinSource && !dm(row.podId))
-      .flatMap((row) => row.installedBy || []);
-    // An installer whose account is gone still counts as someone else.
-    // eslint-disable-next-line no-await-in-loop
-    const bots = await User.find({ _id: { $in: others }, isBot: true }).select('_id').lean();
-    const isBot = new Set(bots.map((bot) => String(bot._id)));
-    if (others.every((installer) => isBot.has(String(installer)))) found.push(...held);
+    const rows = await rowsIfOnlyTheyInstalled(agentName, instanceId, userId);
+    rows.filter((row) => withoutSettings(row.config, (by) => !by).ended.length)
+      .forEach((row) => found.set(String(row._id), row));
   }
-  return found;
+  return [...found.values()];
 };
 
 export const removeUnrecordedSettings = (row: Row, userId: string): Promise<void> => strip(row, userId, (by) => !by);

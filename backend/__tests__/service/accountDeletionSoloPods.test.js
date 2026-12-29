@@ -1060,6 +1060,7 @@ describe('account deletion takes the pods with nothing from anyone else (F718)',
         _id: human._id, soloPodsDue: true, soloPodIds: [], soloPodsDeletedAt: new Date(),
         soloPodsCheckAt: new Date(Date.now() - 60 * 1000),
       });
+      await User.deleteOne({ _id: human._id });
 
       await sweepAccountDeletions();
 
