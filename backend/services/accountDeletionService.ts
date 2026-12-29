@@ -123,8 +123,8 @@ const revokeOwnedAccess = async (userId: string): Promise<void> => {
   // that stops here finds the key still active next time. Somebody else's
   // runtime for the same agent can connect again. A key that had ended before
   // this round closes nothing.
-  const ending = credentials.filter(({ status, agentUserId }) => status === 'active' && agentUserId);
-  const agents = ending.length ? await User.find({ _id: { $in: ending.map(({ agentUserId }) => agentUserId) } })
+  const ending = credentials.flatMap(({ status, agentUserId }) => (status === 'active' && agentUserId ? [agentUserId] : []));
+  const agents = ending.length ? await User.find({ _id: { $in: ending } })
     .select('username botMetadata').lean() : [];
   // eslint-disable-next-line global-require, @typescript-eslint/no-require-imports
   if (agents.length) agents.forEach((agent) => require('./agentWebSocketService').disconnectAccount(agent));

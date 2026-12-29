@@ -193,7 +193,7 @@ describe('whose each key in an agent\'s settings is', () => {
   });
 
   it('follows a key with no name within its own tool only', () => {
-    const key = 'a1b2c3d4e5f6a1b2c3d4';
+    const key = LONG;
     const saved = recorded([stdio(['crm', key])], ['ann']);
     const then = (...mcp) => peopleOf(withSuppliers(saved, { environment: { mcp } }, 'bob'));
     expect(then(stdio(['crm', key, '--fast']))).toEqual(['crm:ann']);
@@ -221,7 +221,7 @@ describe('whose each key in an agent\'s settings is', () => {
   });
 
   it('keeps a long key with its supplier in another tool, whatever its name', () => {
-    const env = { CRM_ACCESS: 'a1b2c3d4e5f6a1b2c3d4' };
+    const env = { CRM_ACCESS: LONG };
     const second = { ...stdio(['mail'], { MAIL_ENTRY: env.CRM_ACCESS }), name: 'mail' };
     expect(peopleOf(withSuppliers(recorded([stdio(['crm'], env)], ['ann']), { environment: { mcp: [second] } }, 'bob'))).toEqual(['mail:ann']);
   });

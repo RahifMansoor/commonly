@@ -377,7 +377,7 @@ const markTold = async (
  * again. Gives back who they are, when it's a person who can be told.
  */
 const tellPerson = async (
-  entry: IConnectionToAnnounce, personId: unknown, mail: { subject: string; lines: string[] }, userId: string, since: Date,
+  entry: IConnectionToAnnounce, personId: Types.ObjectId | string, mail: { subject: string; lines: string[] }, userId: string, since: Date,
 ): Promise<string | undefined> => {
   const owner = await User.findOne({
     _id: personId, isBot: { $ne: true }, accountDeletionRequestedAt: { $exists: false },
