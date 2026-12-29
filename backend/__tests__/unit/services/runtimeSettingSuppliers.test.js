@@ -123,11 +123,40 @@ describe('whose each key in an agent\'s settings is', () => {
   it.each([
     ['GITHUB_ORG', 'acme-inc', 'ORG'], ['PATH', '/usr/bin:/bin', 'PATH'], ['LANG', 'en_US.UTF-8', 'LANG'],
     ['TZ', 'America/Los_Angeles', 'TZ'], ['CRM_SITE', 'acme-inc', 'MAIL_SITE'],
+    ['CLOUDFLARE_ACCOUNT_ID', 'a1b2c3d4e5f6a1b2c3d4e5f6', 'ACCOUNT_ID'], ['KEYCLOAK_CLIENT_ID', 'acme-crm-2', 'KEYCLOAK_CLIENT_ID'],
+    ['GIT_AUTHOR_EMAIL', 'team@acme.example', 'GIT_AUTHOR_EMAIL'],
   ])('ties no other tool to the person whose tool has the same %s', (name, value, theirs) => {
     const first = stdio(['crm'], { [name]: value, API_KEY: 'ann-key' });
     const second = { ...stdio(['mail'], { [theirs]: value, API_KEY: 'bob-key' }), name: 'mail' };
     expect(peopleOf(withSuppliers(recorded([first], ['ann']), { environment: { mcp: [first, second] } }, 'bob')))
       .toEqual(['crm:ann', 'mail:bob']);
+  });
+
+  it.each(['mcp-server-git==2025.1.14', 'token-server==2025.1.14', 'acme-crm-connector-10.21.3'])('knows %s for a package, not a key', (name) => {
+    const tool = (API_KEY, extra) => ({ ...stdio(['uvx', name], { API_KEY }), ...extra });
+    const saved = recorded([tool('ann-key')], ['ann']);
+    const then = (...mcp) => peopleOf(withSuppliers(saved, { environment: { mcp } }, 'bob'));
+    expect(then(tool('ann-key'), tool('bob-key', { name: 'mail' }))).toEqual(['crm:ann', 'mail:bob']);
+    expect(then(tool('bob-key'))).toEqual(['crm:bob']);
+  });
+
+  it('follows a key with no name within its own tool only', () => {
+    const key = 'a1b2c3d4e5f6a1b2c3d4';
+    const saved = recorded([stdio(['crm', key])], ['ann']);
+    const then = (...mcp) => peopleOf(withSuppliers(saved, { environment: { mcp } }, 'bob'));
+    expect(then(stdio(['crm', key, '--fast']))).toEqual(['crm:ann']);
+    expect(then(stdio(['crm'], { CRM_TOKEN: key }))).toEqual(['crm:ann']);
+    expect(then(stdio(['crm', key]), { ...stdio(['mail', key]), name: 'mail' })).toEqual(['crm:ann', 'mail:bob']);
+  });
+
+  it('knows each of two tools with one command when both are renamed at once', () => {
+    const tool = (name, CRM_ACCESS) => ({ ...stdio(['crm'], { CRM_ACCESS }), name });
+    const saved = {
+      environment: { mcp: [tool('one', 'ann-9f2c'), tool('two', 'cat-7d1e')] },
+      suppliedBy: [{ key: 'environment.mcp.one', by: 'ann' }, { key: 'environment.mcp.two', by: 'cat' }],
+    };
+    expect(peopleOf(withSuppliers(saved, { environment: { mcp: [tool('three', 'ann-9f2c'), tool('four', 'cat-7d1e')] } }, 'bob')))
+      .toEqual(['three:ann', 'four:cat']);
   });
 
   it('follows a key under a name that says nothing, to another variable and through a rename', () => {

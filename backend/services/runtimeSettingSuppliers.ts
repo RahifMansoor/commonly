@@ -58,13 +58,16 @@ const withRecord = (config: Config, records: SuppliedSetting[]): Config => {
   return suppliedBy.length ? { ...rest, suppliedBy } : rest;
 };
 
-const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session|(?:^|[_-])(?:pat|dsn|jwt|pin|otp|sig|signature)(?:$|[_-])/i;
+const SECRET_NAME = /key|token|secret|pass|pwd|auth(?!or(?:s|$|[_-]))|cred|bearer|cookie|session|(?:^|[_-])(?:pat|dsn|jwt|pin|otp|sig|signature)(?:$|[_-])/i;
 
 // Even a number or a common word is the secret under one of these.
 const ALWAYS_SECRET = /passw|passphrase|passcode|pwd|secret|(?:^|[_-])(?:pass|pin|otp)$/i;
 
 // AUTH_DOMAIN and SESSION_REGION say where or how, not what the secret is. Nor do PATH or GITHUB_ORG.
 const PLAIN_NAME = /(?:^|[_-])(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|username|provider|model|version|level|port|ttl|timeout|path|lang|locale|tz|timezone|org|organi[sz]ation|project|team)$/i;
+
+// An account's id or an email can be in two people's tools, also as KEYCLOAK_CLIENT_ID.
+const ID_NAME = /(?:^|[_-])(?:id|ids|email)$/i;
 
 // A number, a switch or mode word, a host, an address or a reference to a variable.
 const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabled|disabled|required|optional|token|basic|bearer|digest|jwt|oauth2?|header|cookie|api[-_]?key|(?:[a-z\d-]{1,63}\.){1,5}[a-z]{2,12}|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
@@ -83,7 +86,13 @@ interface Held { name: string; held: string; open: boolean }
 
 const digitsIn = (text: string): number => text.replace(/\D/g, '').length;
 
-const looksLikeKey = (held: string): boolean => /^[\w.~+=-]{20,}$/.test(held) && digitsIn(held) >= 3;
+/** `mcp-server-git==2025.1.14`, a package and its version. */
+const isPackage = (held: string): boolean => held.length <= 100
+  && /^[a-z][\w.-]*(?:[=~]=|-)v?\d+(?:\.\d+)+(?:[.+-]?[a-z]+\d*)?$/i.test(held);
+
+const looksLikeKey = (held: string): boolean => (
+  /^[\w.~+=-]{20,}$/.test(held) && digitsIn(held) >= 3 && !isPackage(held)
+);
 
 /** Some addresses carry a key as a part of their path. */
 const hasKeyInPath = (held: string): boolean => /^https?:\/\//i.test(held)
@@ -94,9 +103,9 @@ const isKeyAddress = (held: string): boolean => KEY_ADDRESS.test(held) || hasKey
 /**
  * How sure it is that a value is a secret. A `strong` one is the same secret
  * wherever it turns up. A `weak` one is a password like `admin` or `4821`, which
- * says nothing under another name. A `likely` one only has a name that doesn't
- * say what it is: `acme-inc` can be in two people's tools, so it counts within
- * one setting.
+ * says nothing under another name. A `likely` one has no name, or one that
+ * doesn't say it's a secret: `acme-inc` or an account's id can be in two
+ * people's tools, so it counts within one setting.
  */
 type Certainty = 'strong' | 'weak' | 'likely';
 
@@ -109,10 +118,11 @@ const certaintyOf = ({ name, held, open }: Held): Certainty | null => {
   if (PLAIN_NAME.test(words)) return null;
   if (ALWAYS_SECRET.test(words)) return named;
   if (PLAIN_VALUE.test(held)) return null;
-  if (SECRET_NAME.test(words)) return named;
-  // Also a bare argument that looks like a key.
-  if (looksLikeKey(held)) return 'strong';
-  return open && !PLAIN_WORD.test(held) ? 'likely' : null;
+  const isId = ID_NAME.test(words);
+  if (SECRET_NAME.test(words) && !isId) return named;
+  // A bare argument counts too when it looks like a key.
+  if (looksLikeKey(held)) return open && !isId ? 'strong' : 'likely';
+  return (open || SECRET_NAME.test(words)) && !PLAIN_WORD.test(held) ? 'likely' : null;
 };
 
 const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|token)\s+/i, '');
@@ -121,7 +131,8 @@ const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|tok
 const pairsIn = (text: string): Held[] => {
   const assigned = text.split(/[\s&]+/)
     .flatMap((part) => (part.includes('?') ? [part, part.slice(part.indexOf('?') + 1)] : [part]))
-    .filter((part) => part.indexOf('=') > 0)
+    // `name==1.2` is a package's version.
+    .filter((part) => part.indexOf('=') > 0 && part[part.indexOf('=') + 1] !== '=')
     .map((part) => ({ name: part.slice(0, part.indexOf('=')).split('?').pop() || '', held: part.slice(part.indexOf('=') + 1) }));
   const headers = text.split('\n').filter((line) => line.includes(':')).map((line) => ({
     name: line.slice(0, line.indexOf(':')).split(/[\s=]/).pop() || '', held: line.slice(line.indexOf(':') + 1),
@@ -213,29 +224,34 @@ export const withSuppliers = (before: unknown, after: Config, writer: unknown): 
     whose.set(secret, people);
   }));
   // One that is gone under its old name was renamed, if one with its address is
-  // new. Of two with one address, one with no secret is known by nothing else.
-  const gone = earlier.filter((one) => !kept.has(one.key));
-  const moved = new Map([...gone.filter((one) => one.hasSecret), ...gone.filter((one) => !one.hasSecret)]
-    .map((one) => [`${groupOf(one)} ${addressOf(one.value)}`, one]));
+  // new. Two can have one address, so each is looked at.
+  const moved = new Map<string, ReadSetting[]>();
+  earlier.filter((one) => !kept.has(one.key)).forEach((one) => {
+    const address = `${groupOf(one)} ${addressOf(one.value)}`;
+    const sharing = moved.get(address);
+    if (sharing) sharing.push(one); else moved.set(address, [one]);
+  });
 
   const peopleOf = (setting: ReadSetting): string[] => {
     const same = byKey.get(setting.key);
     if (same && isDeepStrictEqual(same.value, setting.value)) return suppliersOfOne(same);
-    const source = same || moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`);
+    const sources = same ? [same] : moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`) || [];
     const people = new Set([...setting.values].flatMap((held) => [...(whose.get(held) || [])]));
-    if (source && ([...setting.weak].some((one) => source.weak.has(one))
-      || [...setting.values].some((held) => source.likely.has(held)))) suppliersOfOne(source).forEach((by) => people.add(by));
+    sources.filter((source) => [...setting.weak].some((one) => source.weak.has(one))
+      || [...setting.values].some((held) => source.likely.has(held)))
+      .forEach((source) => suppliersOfOne(source).forEach((by) => people.add(by)));
     if (people.size) {
-      const isNew = (held: string) => !whose.has(held) && !source?.likely.has(held);
-      if ([...setting.secrets, ...setting.likely].some(isNew) || [...setting.weak].some((one) => !source?.weak.has(one))) {
+      const isNew = (held: string) => !whose.has(held) && !sources.some((source) => source.likely.has(held));
+      if ([...setting.secrets, ...setting.likely].some(isNew)
+        || [...setting.weak].some((one) => !sources.some((source) => source.weak.has(one)))) {
         people.add(String(writer));
       }
       return [...people];
     }
-    if (setting.hasSecret || !source) return [String(writer)];
-    // Neither has a secret now, so it goes by its address.
-    return !source.hasSecret && addressOf(source.value) === addressOf(setting.value)
-      ? suppliersOfOne(source) : [String(writer)];
+    if (setting.hasSecret) return [String(writer)];
+    // With no secret before or now, it goes by its address.
+    const source = sources.find((one) => !one.hasSecret && addressOf(one.value) === addressOf(setting.value));
+    return source ? suppliersOfOne(source) : [String(writer)];
   };
 
   return withRecord(after, settings.flatMap((setting): SuppliedSetting[] => {
