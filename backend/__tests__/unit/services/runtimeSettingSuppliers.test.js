@@ -132,6 +132,8 @@ describe('whose each key in an agent\'s settings is', () => {
     const tool = (extra) => http({ url: 'https://crm.example.com/s/a1b2c3d4e5f6a1b2c3d4/mcp', ...extra });
     expect(peopleOf(withSuppliers(recorded([tool()], ['ann']), { environment: { mcp: [tool({ headers: { 'X-Api-Key': 'bob-key' } })] } }, 'bob')))
       .toEqual(['crm:ann', 'crm:bob']);
+    expect(peopleOf(withSuppliers(recorded([tool()], ['ann']), { environment: { mcp: [{ ...tool({ headers: HEADERS }), name: 'two' }] } }, 'bob')))
+      .toEqual(['two:ann', 'two:bob']);
   });
 
   it('knows a key in a variable passed to a command', () => {

@@ -72,9 +72,9 @@ const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabl
 // What else a value can be when its name says nothing of a secret.
 const PLAIN_WORD = /^(?:[a-z_]{1,12}|[~.]{0,2}\/[\w./-]*)$/i;
 
-// These are keys themselves: an address with a sign-in in it, and one made to post to.
-// Some addresses carry the key as a part of their path.
+// Some addresses carry a key as a part of their path.
 const KEY_IN_PATH = /^https?:\/\/\S*?\/(?=[\w.~=-]{20,}(?:[/?#]|$))([\w.~=-]+)/i;
+// These are keys themselves: an address with a sign-in in it, and one made to post to.
 const KEY_ADDRESS = /:\/\/[^\s/@]+@|^https?:\/\/(?:hooks\.|\S*webhook)/i;
 
 // `-e GITHUB_PAT=…` and `X-Team: …` in a command: a variable or header, as in `env` and `headers`.
@@ -85,9 +85,11 @@ interface Held { name: string; held: string; open: boolean }
 
 const digitsIn = (text = ''): number => text.replace(/\D/g, '').length;
 
+const isKeyAddress = (held: string): boolean => KEY_ADDRESS.test(held) || digitsIn(KEY_IN_PATH.exec(held)?.[1]) >= 3;
+
 const isSecret = ({ name, held, open }: Held): boolean => {
   if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD') return false;
-  if (KEY_ADDRESS.test(held) || digitsIn(KEY_IN_PATH.exec(held)?.[1]) >= 3) return true;
+  if (isKeyAddress(held)) return true;
   // authDomain reads as auth_Domain.
   const words = name.replace(/([a-z\d])([A-Z])/g, '$1_$2');
   if (PLAIN_NAME.test(words)) return false;
@@ -131,7 +133,7 @@ const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
 };
 
 /** A password like `admin` or `4821` says nothing in another place, so it only counts under its own name. */
-const isWeak = (held: string): boolean => PLAIN_VALUE.test(held) || PLAIN_WORD.test(held);
+const isWeak = (held: string): boolean => !isKeyAddress(held) && (PLAIN_VALUE.test(held) || PLAIN_WORD.test(held));
 
 interface ReadSetting extends Setting { values: Set<string>; secrets: Set<string>; weak: Set<string> }
 
