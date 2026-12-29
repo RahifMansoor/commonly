@@ -45,6 +45,7 @@ export async function agentCommentedOnPostSince(
 export const PERSON_WAITING_EVENT_TYPES: readonly string[] = ['chat.mention', 'thread.mention', 'dm.message'];
 
 interface RetiredEvent {
+  _id?: unknown;
   agentName?: string;
   instanceId?: string;
   podId?: unknown;
@@ -278,6 +279,8 @@ export async function noteUnansweredMention(
         agentLabel: AgentIdentityService.resolveAgentDisplayLabel(agent, agentName),
         attempts: Number(event.attempts) || 0,
         ...(stillPending ? { stillPending: true } : {}),
+        // An earlier try may have written it and stopped before the row said so.
+        onceKey: `unanswered:${String(event._id)}:${key}`,
         messageId: (messageId as string | number | null | undefined) ?? null,
         threadRootId: (payload.threadRootId as string | number | null | undefined) ?? null,
       });
