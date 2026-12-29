@@ -66,10 +66,13 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   carries it). A setting is on record to everyone who put a secret in it, until
   every secret that was there is replaced; moving one to another name or a
   renamed entry changes nothing. A setting with no secret goes by its address.
-  A tool holding two people's keys goes whole when either leaves. Numbers,
-  on/off values, one-word modes, hosts, plain addresses and references to a
-  variable don't count as secrets, and neither does a value whose name ends in
-  `_REGION`, `_DOMAIN`, `_NAME` and the like. A setting saved before that stays, unless the person
+  A tool holding two people's keys goes whole when either leaves. In a tool's
+  variables and headers and in a skill's settings, a value counts as a secret
+  unless it plainly isn't one: a number, an on/off value, a short word, a host,
+  an address with no sign-in, a path, a reference to a variable, or a value whose
+  name ends in `_REGION`, `_DOMAIN`, `_NAME` and the like. When somebody adds a
+  key to a setting with nobody on record, it keeps an empty record beside
+  theirs. A setting saved before that stays, unless the person
   leaving is the agent's only installer: then it counts as theirs. A user
   token with no maker on record (`apiTokenIssuedBy`) ends with the agent's owner
   when no install row names anybody else, uninstalled rows included. A deleted
@@ -84,7 +87,8 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   pods then gets one line for each thing that stopped, never saying who left:
   a connection, a GroupMe or feed access token, a bot id, ingest tokens, an
   installed app, invite links, or an agent's webhook or keys. The admins get
-  one email for a site-wide feed. The owner of someone else's connector gets
+  one email for a site-wide feed. Someone whose own key was in a tool that went
+  gets one email saying so (`agent-tool`). The owner of someone else's connector gets
   one email about everything of the person's that stopped on it, even when the
   connector is off or in no pod, and not the admins' one as well. A connection
   of their own that was already off ends with no line. The owner's email is

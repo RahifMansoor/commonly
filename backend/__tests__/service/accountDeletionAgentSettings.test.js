@@ -18,7 +18,8 @@ jest.mock('../../config/db-pg', () => ({
 }));
 jest.mock('../../repositories/recordChainRepository', () => ({ deleteOpeningsFor: async () => 0 }));
 jest.mock('../../services/objectStore', () => ({ getObjectStore: () => ({ deletePrefix: async () => 0 }) }));
-jest.mock('../../services/emailService', () => ({ sendEmail: async () => ({ data: {} }) }));
+const mockMails = [];
+jest.mock('../../services/emailService', () => ({ sendEmail: async (mail) => { mockMails.push(mail); return { data: {} }; } }));
 
 const express = require('express');
 const request = require('supertest');
@@ -54,6 +55,7 @@ describe('keys a departed person put in an agent\'s settings', () => {
   beforeEach(async () => {
     await clearMongoDb();
     mockLines.length = 0;
+    mockMails.length = 0;
     // An admin may edit another member's agent.
     gone = await User.create({ username: 'gone-person', email: 'gone@example.com', password: PASSWORD, role: 'admin' });
     other = await User.create({ username: 'kept-person', email: 'kept@example.com', password: 'Kept-person-123!', role: 'admin' });
@@ -102,6 +104,23 @@ describe('keys a departed person put in an agent\'s settings', () => {
     ['gone-person', 'their-key', 'their-secret', HOOK, 'openai'].forEach((word) => expect(said).not.toContain(word));
     expect(mockLines.every((line) => line.content.includes('Forge'))).toBe(true);
     expect(await AccountDeletion.findById(gone._id).lean()).not.toHaveProperty('connectionsToAnnounce');
+  });
+
+  it('take a tool with them that also held someone else\'s key, and that person hears it once', async () => {
+    const row = await seat(gone._id, {}, { displayName: 'Forge <b>' });
+    const tool = (env) => ({ environment: { mcp: [{ ...MCP, env }] } });
+    expect((await save(gone, tool({ API_KEY: 'their-key-1' }))).status).toBe(200);
+    expect((await save(other, tool({ API_KEY: 'their-key-1', OTHER_TOKEN: 'makers-key-1' }))).status).toBe(200);
+
+    await leave();
+
+    expect((await read(row)).environment.mcp).toEqual([]);
+    const told = mockMails.filter(({ to }) => to === 'kept@example.com');
+    expect(told).toHaveLength(1);
+    expect(told[0].textBody).toMatch(/A tool on the agent Forge <b> in the pod Shared was removed.*add the tool again with your own key/);
+    expect(told[0].htmlBody).toContain('Forge &lt;b&gt;');
+    ['gone-person', 'gone@example.com', 'their-key-1', 'makers-key-1'].forEach((word) => expect(JSON.stringify(told)).not.toContain(word));
+    expect((await AccountDeletion.findById(gone._id).lean())?.connectionsToAnnounce).toBeUndefined();
   });
 
   it('stay once the owner replaced them, and still go when the owner saved something else', async () => {
@@ -176,6 +195,15 @@ describe('keys a departed person put in an agent\'s settings', () => {
   describe('saved before anyone was recorded', () => {
     const OLD = { runtime: { runtimeType: 'webhook', webhookUrl: HOOK } };
     const elsewhere = () => Pod.create({ name: 'Elsewhere', type: 'chat', createdBy: other._id, members: [other._id] });
+
+    it('go when they are the only installer, also once an admin added a key beside theirs', async () => {
+      const tool = (env) => ({ environment: { mcp: [{ ...MCP, env }] } });
+      const row = await seat(gone._id, tool({ API_KEY: 'their-key-1' }));
+      expect((await save(other, tool({ API_KEY: 'their-key-1', OTHER_TOKEN: 'makers-key-1' }))).status).toBe(200);
+      await leave();
+      expect((await read(row)).environment.mcp).toEqual([]);
+      expect(mockMails.filter(({ to }) => to === 'kept@example.com')).toHaveLength(1);
+    });
 
     it('go when they are the only installer, from a copy a mention made as well', async () => {
       const mine = await seat(gone._id, OLD);

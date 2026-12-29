@@ -5,8 +5,9 @@ import mongoose, { Document, Schema, Types } from 'mongoose';
  * with a token or a bot id of theirs on it. Also a pod whose invite links they made
  * (`pod-invite`, with the pod's id), an app they installed in one
  * (`app-install`, with the installation's id) and an agent in whose settings
- * they put a key (`agent-settings`, with the installation's id). Ids and types
- * only.
+ * they put a key (`agent-settings`, with the installation's id). And someone
+ * who stays and had a key in a tool that went with theirs (`agent-tool`, with
+ * the installation's id and that person's, `<row>:<person>`). Ids and types only.
  */
 export interface IConnectionToAnnounce {
   connectionId: string;

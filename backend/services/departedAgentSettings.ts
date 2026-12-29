@@ -44,21 +44,35 @@ const dontAnnounce = async (userId: string, connectionId: string): Promise<void>
   await AccountDeletion.updateOne({ _id: userId }, { $pull: { connectionsToAnnounce: { connectionId } } });
 };
 
-/** Someone else's running agent in a pod: its owner is told. A DM's row and one a mention made name no owner. */
+/** A running agent somebody installed in a pod. A DM's row and one a mention made are copies of it. */
+const isInstalledInPod = async (row: Row): Promise<boolean> => (
+  row.status !== 'uninstalled' && !row.config?.autoJoinSource && !(await inDmPods([row.podId]))(row.podId)
+);
+
+/** Someone else's: its owner is told. */
 const hasOwnerToTell = async (row: Row, userId: string): Promise<boolean> => {
-  if (row.status === 'uninstalled' || row.config?.autoJoinSource || String(row.installedBy) === userId) return false;
-  if ((await inDmPods([row.podId]))(row.podId)) return false;
+  if (String(row.installedBy) === userId) return false;
   return Boolean(await User.exists({ _id: row.installedBy, isBot: { $ne: true } }));
 };
 
 const strip = async (row: Row, userId: string, isTheirs: (by?: string) => boolean): Promise<void> => {
-  const { config, ended } = withoutSettings(row.config, isTheirs);
-  const tell = ended.length > 0 && await hasOwnerToTell(row, userId);
+  const { config, ended, alsoIn } = withoutSettings(row.config, isTheirs);
+  const inPod = ended.length > 0 && await isInstalledInPod(row);
+  const tell = inPod && await hasOwnerToTell(row, userId);
   const rowId = String(row._id);
+  // Whoever else had a key in what goes is told themselves, not only the pod.
+  const notices = [...(tell ? [rowId] : []), ...(inPod ? alsoIn.map((person) => `${rowId}:${person}`) : [])];
+  const takeBack = async (): Promise<void> => {
+    for (const id of notices) await dontAnnounce(userId, id); // eslint-disable-line no-await-in-loop
+  };
   if (tell) {
     await announceLater(userId, {
       connectionId: rowId, type: 'agent-settings', podIds: [String(row.podId)], settings: ended,
     });
+  }
+  for (const id of notices.filter((one) => one !== rowId)) {
+    // eslint-disable-next-line no-await-in-loop
+    await announceLater(userId, { connectionId: id, type: 'agent-tool', podIds: [] });
   }
   const parts = ['runtime', 'environment', 'suppliedBy'];
   const kept = parts.filter((part) => config[part] !== undefined);
@@ -74,12 +88,12 @@ const strip = async (row: Row, userId: string, isTheirs: (by?: string) => boolea
   } catch (error) {
     // Still in place, so there's nothing to say yet: the round that takes them
     // out lists the pod again.
-    const now = tell ? await AgentInstallation.findById(row._id).lean() as Row | null : null;
-    if (now && withoutSettings(now.config, isTheirs).ended.length) await dontAnnounce(userId, rowId);
+    const now = notices.length ? await AgentInstallation.findById(row._id).lean() as Row | null : null;
+    if (now && withoutSettings(now.config, isTheirs).ended.length) await takeBack();
     throw error;
   }
   if (written.matchedCount) return;
-  if (tell) await dontAnnounce(userId, rowId);
+  await takeBack();
   throw Object.assign(new Error('the settings changed meanwhile'), { name: 'SettingsChanged' });
 };
 

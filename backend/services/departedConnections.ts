@@ -10,6 +10,7 @@ import PodInvite from '../models/PodInvite';
 import RoomGrant from '../models/RoomGrant';
 import User from '../models/User';
 import { findHostedMcpEntry, HOSTED_MCP_ENTRIES } from '../integrations/hostedMcp/entries';
+import { escapeHtml } from '../utils/escape';
 import { clearProviderKey, findProviderKeysOfOwner } from '../repositories/agentProviderKeyRepository';
 import { findGithubGigBindingsOf, removeGithubGigBinding } from '../repositories/githubGigBindingRepository';
 import {
@@ -370,40 +371,33 @@ const markTold = async (
 };
 
 /**
- * One email to the connector's owner about everything on it that stopped. It's
- * marked as told before it goes out, so a round that stops right after sending
- * doesn't send it again. A send that fails clears the mark and throws, and a
- * later round tries again. Gives back who the owner is, when it's a person who
- * can be told.
+ * One email to somebody who stays about what stopped. It's marked as told
+ * before it goes out, so a round that stops right after sending doesn't send it
+ * again. A send that fails clears the mark and throws, and a later round tries
+ * again. Gives back who they are, when it's a person who can be told.
  */
-const tellOwner = async (
-  entry: IConnectionToAnnounce, ended: Ended[], userId: string, since: Date,
+const tellPerson = async (
+  entry: IConnectionToAnnounce, personId: unknown, mail: { subject: string; lines: string[] }, userId: string, since: Date,
 ): Promise<string | undefined> => {
-  const parts = ended.flatMap(({ action }) => OWNER_MAIL[action] || []);
-  if (!parts.length) return undefined;
-  const row = await Integration.findById(entry.connectionId).select('createdBy').lean() as { createdBy?: Types.ObjectId } | null;
-  if (!row?.createdBy) return undefined;
   const owner = await User.findOne({
-    _id: row.createdBy, isBot: { $ne: true }, accountDeletionRequestedAt: { $exists: false },
+    _id: personId, isBot: { $ne: true }, accountDeletionRequestedAt: { $exists: false },
   }).select('email').lean() as { _id: unknown; email?: string } | null;
   if (!owner || !owner.email) return undefined;
   const ownerId = String(owner._id);
   if (entry.ownerToldAt) return ownerId;
-  const label = labelOf(entry);
-  const lines = parts.map(({ line }) => line(label));
   if (!await markTold(userId, entry.connectionId, 'ownerToldAt')) return ownerId;
   try {
     // eslint-disable-next-line global-require, @typescript-eslint/no-require-imports
     await require('./emailService').sendEmail({
       to: owner.email,
-      subject: parts.length === 1 ? parts[0].subject(label) : `Some of what your ${label} connector used stopped working`,
-      textBody: lines.join('\n\n'),
-      htmlBody: lines.map((line) => `<p>${line}</p>`).join(''),
+      subject: mail.subject,
+      textBody: mail.lines.join('\n\n'),
+      htmlBody: mail.lines.map((line) => `<p>${escapeHtml(line)}</p>`).join(''),
     });
   } catch (error) {
     const { code, name } = error as { code?: string; name?: string };
     if (code === 'EMAIL_NOT_CONFIGURED' || since.getTime() < Date.now() - OWNER_EMAIL_TRY_MS) {
-      console.warn('[account-deletion] an owner was not emailed what ended on a %s connector: %s', label, name || 'Error');
+      console.warn('[account-deletion] somebody was not emailed what ended (%s): %s', entry.type, name || 'Error');
       return ownerId;
     }
     await AccountDeletion.updateOne(
@@ -415,10 +409,43 @@ const tellOwner = async (
   return ownerId;
 };
 
+/** The connector's owner, about everything on it that stopped. */
+const tellOwner = async (
+  entry: IConnectionToAnnounce, ended: Ended[], userId: string, since: Date,
+): Promise<string | undefined> => {
+  const parts = ended.flatMap(({ action }) => OWNER_MAIL[action] || []);
+  if (!parts.length) return undefined;
+  const row = await Integration.findById(entry.connectionId).select('createdBy').lean() as { createdBy?: Types.ObjectId } | null;
+  if (!row?.createdBy) return undefined;
+  const label = labelOf(entry);
+  return tellPerson(entry, row.createdBy, {
+    subject: parts.length === 1 ? parts[0].subject(label) : `Some of what your ${label} connector used stopped working`,
+    lines: parts.map(({ line }) => line(label)),
+  }, userId, since);
+};
+
 const agentLabel = async (rowId: string): Promise<string> => {
   const row = await AgentInstallation.findById(rowId).select('displayName agentName').lean() as
     { displayName?: string; agentName?: string } | null;
   return row?.displayName || row?.agentName || 'An agent';
+};
+
+/**
+ * Someone who stays, whose key went with a tool that also held the departed
+ * person's. An agent has its settings in each pod, so the pod is named, to
+ * somebody who is still in it.
+ */
+const tellToolHolder = async (entry: IConnectionToAnnounce, userId: string, since: Date): Promise<void> => {
+  const [rowId, personId] = entry.connectionId.split(':');
+  const label = await agentLabel(rowId);
+  const row = await AgentInstallation.findById(rowId).select('podId').lean() as { podId?: Types.ObjectId } | null;
+  const pod = row?.podId ? await Pod.findOne({ _id: row.podId, members: personId }).select('name').lean() : null;
+  const where = pod?.name ? `${label} in the pod ${pod.name}` : label;
+  await tellPerson(entry, personId, {
+    subject: `A tool you had a key in was removed from ${label.replace(/[\r\n]+/g, ' ')}`,
+    lines: [`A tool on the agent ${where} was removed, because someone else who had a key in it left and their account was deleted. `
+      + 'You had added a key to it too. You can add the tool again with your own key in the agent\'s settings.'],
+  }, userId, since);
 };
 
 const appName = async (installId: string): Promise<string> => {
@@ -476,6 +503,11 @@ const whatEnded = async (entry: IConnectionToAnnounce, userId: string): Promise<
  */
 const announceEnded = async (entry: IConnectionToAnnounce, userId: string, since: Date): Promise<void> => {
   const { connectionId } = entry;
+  if (entry.type === 'agent-tool') {
+    await tellToolHolder(entry, userId, since);
+    await AccountDeletion.updateOne({ _id: userId }, { $pull: { connectionsToAnnounce: { connectionId } } });
+    return;
+  }
   const ended = await whatEnded(entry, userId);
   const forPods = ended.filter(({ ownerOnly }) => !ownerOnly);
   for (const podId of forPods.length ? entry.podIds : []) {
@@ -666,6 +698,7 @@ export const removeOwnedConnections = async (userId: string): Promise<void> => {
     // Theirs first, so a row holding both kinds is read again for the second.
     await attempt('agent-settings', async () => {
       stillOn.add('agent-settings');
+      stillOn.add('agent-tool');
       for (const row of await rowsWithTheirSettings(userId)) {
         // eslint-disable-next-line no-await-in-loop
         await attemptSettings(row._id, () => removeTheirSettings(row, userId));
@@ -675,11 +708,12 @@ export const removeOwnedConnections = async (userId: string): Promise<void> => {
         await attemptSettings(row._id, () => removeUnrecordedSettings(row, userId));
       }
       stillOn.delete('agent-settings');
+      stillOn.delete('agent-tool');
     });
     // Read now, because the steps above add to it.
     const told = await AccountDeletion.findById(userId).select('connectionsToAnnounce').lean();
     for (const entry of told?.connectionsToAnnounce || []) {
-      if (stillOn.has(entry.connectionId) || stillOn.has(entry.type)) continue; // eslint-disable-line no-continue
+      if (stillOn.has(entry.connectionId.split(':')[0]) || stillOn.has(entry.type)) continue; // eslint-disable-line no-continue
       // eslint-disable-next-line no-await-in-loop
       await attempt(entry.connectionId, () => announceEnded(entry, userId, receipt?.createdAt || new Date()));
     }

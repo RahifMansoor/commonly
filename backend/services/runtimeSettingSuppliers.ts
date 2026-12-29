@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'util';
  * Whose each key in an agent's settings is. The record sits in the config
  * itself (`config.suppliedBy`), so a row copied from another carries it along.
  * It names a setting and a user id, never any part of a key. A setting with two
- * people's keys in it has a record for each. One saved before this has none.
+ * people's keys in it has a record for each. One saved before this has none, or
+ * an empty one once somebody adds a key to it.
  */
 export interface SuppliedSetting { key: string; by: string }
 
@@ -55,16 +56,42 @@ const withRecord = (config: Config, suppliedBy: SuppliedSetting[]): Config => {
   return suppliedBy.length ? { ...rest, suppliedBy } : rest;
 };
 
-const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session/i;
+const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session|(?:^|[_-])(?:pat|dsn|jwt|pin|otp|sig|signature)(?:$|[_-])/i;
+
+// Even a number or a common word is the secret under one of these.
+const ALWAYS_SECRET = /passw|passphrase|passcode|pwd|secret|(?:^|[_-])(?:pass|pin|otp)$/i;
 
 // AUTH_DOMAIN and SESSION_REGION say where or how, not what the secret is.
-const PLAIN_NAME = /(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|provider|version|level|port|ttl|timeout)$/i;
+const PLAIN_NAME = /(?:^|[_-])(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|username|provider|model|version|level|port|ttl|timeout)$/i;
 
-// A number (MAX_TOKENS), a switch (USE_AUTH), a mode word (AUTH_MODE), a host or
-// address (AUTH_URL) or a reference to a variable is no secret, whatever its name says.
-const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|[a-z_]{1,12}|api-key|(?:[a-z\d-]{1,63}\.){1,5}[a-z]{2,12}|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
+// A number, a switch or mode word, a host, an address or a reference to a variable.
+const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabled|disabled|required|optional|token|basic|bearer|digest|jwt|oauth2?|header|cookie|api[-_]?key|(?:[a-z\d-]{1,63}\.){1,5}[a-z]{2,12}|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
 
-interface Held { name: string; held: string }
+// What else a value can be when its name says nothing of a secret.
+const PLAIN_WORD = /^(?:[a-z_]{1,12}|[~.]{0,2}\/[\w./-]*)$/i;
+
+// These are keys themselves: an address with a sign-in in it, and one made to post to.
+const KEY_ADDRESS = /:\/\/[^\s/@]+@|^https?:\/\/(?:hooks\.|\S*webhook)/i;
+
+// `-e GITHUB_PAT=…` and `X-Team: …` in a command: a variable or header, as in `env` and `headers`.
+const VARIABLE_NAME = /^(?:[A-Z][A-Z\d_]*|[Xx]-[\w-]+)$/;
+
+/** `open`: a variable, a header or a skill's setting, where a value is a secret unless it's plainly not. */
+interface Held { name: string; held: string; open: boolean }
+
+const isSecret = ({ name, held, open }: Held): boolean => {
+  if (!held || /^\$\{\w+\}$/.test(held)) return false;
+  if (KEY_ADDRESS.test(held)) return true;
+  // authDomain reads as auth_Domain.
+  const words = name.replace(/([a-z\d])([A-Z])/g, '$1_$2');
+  if (PLAIN_NAME.test(words)) return false;
+  if (ALWAYS_SECRET.test(words)) return true;
+  if (PLAIN_VALUE.test(held)) return false;
+  if (SECRET_NAME.test(words)) return true;
+  if (open) return !PLAIN_WORD.test(held);
+  // A bare argument that looks like a key.
+  return /^[\w.~+=-]{20,}$/.test(held) && held.replace(/\D/g, '').length >= 3;
+};
 
 const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|token)\s+/i, '');
 
@@ -77,7 +104,7 @@ const pairsIn = (text: string): Held[] => {
   const headers = text.split('\n').filter((line) => line.includes(':')).map((line) => ({
     name: line.slice(0, line.indexOf(':')).split(/[\s=]/).pop() || '', held: line.slice(line.indexOf(':') + 1),
   }));
-  return [...assigned, ...headers];
+  return [...assigned, ...headers].map((one) => ({ ...one, open: VARIABLE_NAME.test(one.name) }));
 };
 
 /**
@@ -85,26 +112,32 @@ const pairsIn = (text: string): Held[] => {
  * header, the flag before an argument, or a pair inside a text. The word in
  * front of a header's key isn't part of the key.
  */
-const valuesIn = (value: unknown, name = ''): Held[] => {
+const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   if (typeof value === 'string') {
-    return [{ name, held: value }, ...pairsIn(value)].map((one) => ({ name: one.name, held: bare(one.held) }));
+    return [{ name, held: value, open }, ...pairsIn(value)].map((one) => ({ ...one, held: bare(one.held) }));
   }
   if (Array.isArray(value)) {
     // `--api-key`, then the key.
-    return value.flatMap((part, at) => valuesIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? String(value[at - 1]) : name));
+    return value.flatMap((part, at) => (
+      valuesIn(part, /^-[^=]+$/.test(String(value[at - 1])) ? String(value[at - 1]) : name, open)));
   }
-  return Object.entries(asObject(value)).flatMap(([key, part]) => valuesIn(part, key));
+  return Object.entries(asObject(value)).flatMap(([key, part]) => valuesIn(part, key, open));
 };
 
 interface ReadSetting extends Setting { values: Set<string>; secrets: Set<string> }
 
-/** A setting with every value in it, and the ones their own names mark as secret. */
+/** A setting with every value in it, and the ones that are secrets. */
 const read = (setting: Setting): ReadSetting => {
-  const values = valuesIn(setting.value);
-  const secrets = values.filter(({ name, held }) => (
-    SECRET_NAME.test(name) && !PLAIN_NAME.test(name) && !PLAIN_VALUE.test(held)
-  ));
-  return { ...setting, values: new Set(values.map(({ held }) => held)), secrets: new Set(secrets.map(({ held }) => held)) };
+  const { path, value } = setting;
+  const isTool = path[1] === 'mcp';
+  const values = typeof value === 'string' ? valuesIn(value, '', false)
+    : Object.entries(asObject(value)).flatMap(([field, part]) => (
+      valuesIn(part, field, !isTool || field === 'env' || field === 'headers')));
+  return {
+    ...setting,
+    values: new Set(values.map(({ held }) => held)),
+    secrets: new Set(values.filter(isSecret).map(({ held }) => held)),
+  };
 };
 
 /** What a setting with no secret is known by when its name or its other fields change. */
@@ -116,47 +149,54 @@ const addressOf = (value: unknown): string => {
 
 const groupOf = ({ path }: Setting): string => path.slice(0, -1).join('.');
 
+/** On record for a setting that also holds a key nobody is known to have added. */
+const NOBODY = '';
+
 /**
  * `after` with its record brought up to date. A setting is on record to
  * everyone whose secret may be in it: whoever wrote one keeps it while any
  * secret from before is still there, under whatever name, and a writer who adds
  * a secret is named beside them. One that never had a secret goes by its
  * address. A setting whose secrets or address were all replaced is the
- * writer's alone. Nobody on record stays nobody. A record already in `after` is
- * ignored, since a request could have sent it.
+ * writer's alone. Nobody on record stays nobody, also beside a writer who adds
+ * a secret. A record already in `after` is ignored, since a request could have
+ * sent it.
  */
 export const withSuppliers = (before: unknown, after: Config, writer: unknown): Config => {
   const earlier = settingsOf(before).map(read);
   const settings = settingsOf(after).map(read);
   const kept = new Set(settings.map(({ key }) => key));
   const byKey = new Map(earlier.map((one) => [one.key, one]));
-  const holding = new Map<string, Set<ReadSetting>>();
+  const known = suppliersOf(before);
+  const suppliersOfOne = ({ key }: Setting): string[] => known.get(key) || [NOBODY];
+  /** Each secret from before, and whose it may be. */
+  const whose = new Map<string, Set<string>>();
   earlier.forEach((one) => one.secrets.forEach((secret) => {
-    holding.set(secret, (holding.get(secret) || new Set()).add(one));
+    const people = whose.get(secret) || new Set<string>();
+    suppliersOfOne(one).forEach((by) => people.add(by));
+    whose.set(secret, people);
   }));
   // One with no secret that is gone under its old name was renamed.
   const moved = new Map(earlier.filter((one) => !kept.has(one.key) && !one.secrets.size)
     .map((one) => [`${groupOf(one)} ${addressOf(one.value)}`, one]));
 
-  /** The earlier settings this one still is, or has a secret from. */
-  const cameFrom = (setting: ReadSetting): ReadSetting[] => {
+  const peopleOf = (setting: ReadSetting): string[] => {
     const same = byKey.get(setting.key);
-    if (same && isDeepStrictEqual(same.value, setting.value)) return [same];
-    const sources = new Set([...setting.values].flatMap((held) => [...(holding.get(held) || [])]));
-    if (sources.size || setting.secrets.size) return [...sources];
-    if (same && !same.secrets.size && addressOf(same.value) === addressOf(setting.value)) return [same];
+    if (same && isDeepStrictEqual(same.value, setting.value)) return suppliersOfOne(same);
+    const people = new Set([...setting.values].flatMap((held) => [...(whose.get(held) || [])]));
+    if (people.size) {
+      if ([...setting.secrets].some((secret) => !whose.has(secret))) people.add(String(writer));
+      return [...people];
+    }
+    if (setting.secrets.size) return [String(writer)];
+    if (same && !same.secrets.size && addressOf(same.value) === addressOf(setting.value)) return suppliersOfOne(same);
     const renamed = moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`);
-    return renamed ? [renamed] : [];
+    return renamed ? suppliersOfOne(renamed) : [String(writer)];
   };
 
-  const known = suppliersOf(before);
   return withRecord(after, settings.flatMap((setting): SuppliedSetting[] => {
-    const sources = cameFrom(setting);
-    const added = !sources.some((one) => isDeepStrictEqual(one.value, setting.value))
-      && [...setting.secrets].some((secret) => !sources.some((one) => one.values.has(secret)));
-    const people = new Set(sources.flatMap((one) => known.get(one.key) || []));
-    if (!sources.length || added) people.add(String(writer));
-    return [...people].map((by) => ({ key: setting.key, by }));
+    const people = peopleOf(setting);
+    return people.some(Boolean) ? people.map((by) => ({ key: setting.key, by })) : [];
   }));
 };
 
@@ -169,11 +209,12 @@ export const withRuntimeOf = (config: Config, source: Config): Config => withRec
 /**
  * `config` without the settings `isTheirs` picks, asked for each person one is
  * recorded to, or once with nobody. A tool goes whole, also when somebody else
- * has a key in it. `ended` says what kind went. The others stay as they are.
+ * has a key in it: `alsoIn` names them. `ended` says what kind went. The others
+ * stay as they are.
  */
 export const withoutSettings = (
   config: unknown, isTheirs: (by: string | undefined) => boolean,
-): { config: Config; ended: Array<'webhook' | 'keys'> } => {
+): { config: Config; ended: Array<'webhook' | 'keys'>; alsoIn: string[] } => {
   const known = suppliersOf(config);
   const gone = settingsOf(config).filter(({ key }) => (known.get(key) || [undefined]).some((by: string | undefined) => isTheirs(by)));
   const next: Config = { ...asObject(config) };
@@ -198,5 +239,6 @@ export const withoutSettings = (
       ...(goneKeys.has('runtime.webhookUrl') ? ['webhook' as const] : []),
       ...(gone.some(({ key }) => key !== 'runtime.webhookUrl') ? ['keys' as const] : []),
     ],
+    alsoIn: [...new Set(gone.flatMap(({ key }) => known.get(key) || []))].filter((by) => by && !isTheirs(by)),
   };
 };

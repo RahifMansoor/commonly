@@ -75,15 +75,54 @@ describe('whose each key in an agent\'s settings is', () => {
     expect(peopleOf(saved)).toEqual(['crm:ann', 'crm:bob']);
     expect(peopleOf(withSuppliers(saved, { environment: { mcp: [{ ...both, args: ['--fast'] }] } }, 'cat'))).toEqual(['crm:ann', 'crm:bob']);
     ['ann', 'bob'].forEach((person) => {
-      expect(withoutSettings(saved, (by) => by === person)).toEqual({ config: { environment: { mcp: [] } }, ended: ['keys'] });
+      expect(withoutSettings(saved, (by) => by === person)).toEqual({
+        config: { environment: { mcp: [] } }, ended: ['keys'], alsoIn: [person === 'ann' ? 'bob' : 'ann'],
+      });
     });
     expect(withoutSettings(saved, (by) => !by).ended).toEqual([]);
     expect(peopleOf(withSuppliers(saved, { environment: { mcp: [stdio(['crm'], { API_KEY: 'cat-key' })] } }, 'cat'))).toEqual(['crm:cat']);
   });
 
-  it('names someone who adds a key to a tool nobody is recorded for', () => {
+  it('names someone who adds a key to a tool nobody is recorded for, and keeps that the other is unknown', () => {
     const both = stdio(['crm'], { API_KEY: 'ann-key', OTHER_TOKEN: 'bob-key' });
-    expect(peopleOf(withSuppliers(recorded([withKey], []), { environment: { mcp: [both] } }, 'bob'))).toEqual(['crm:bob']);
+    expect(peopleOf(withSuppliers(recorded([withKey], []), { environment: { mcp: [both] } }, 'bob'))).toEqual(['crm:', 'crm:bob']);
+  });
+
+  it('takes out a tool with an unknown key in it when the unknown ones go', () => {
+    const saved = { ...recorded([withKey], ['', 'bob']), runtime: {} };
+    expect(withoutSettings(saved, (by) => !by)).toMatchObject({ ended: ['keys'], alsoIn: ['bob'], config: { environment: { mcp: [] } } });
+    expect(withoutSettings(saved, (by) => by === 'bob').alsoIn).toEqual([]);
+  });
+
+  it.each([
+    ['GITHUB_PAT', 'ann-pat'], ['DATABASE_URL', 'postgres://crm:ann-pw@db.example.com/crm'], ['SLACK_URL', 'https://hooks.example.com/T1/B1'],
+    ['PASSWORD', 'hunter'], ['DB_PIN', '4821'], ['CRM_ACCESS', 'ann-9f2c'], ['PASSPORT', 'ann-passport'],
+  ])('knows the value of %s for a key', (name, value) => {
+    const tool = (env, ...args) => stdio(['crm', ...args], env);
+    const then = (next) => peopleOf(withSuppliers(recorded([tool({ [name]: value })], ['ann']), { environment: { mcp: [next] } }, 'bob'));
+    expect(then(tool({ [name]: value }, '--fast'))).toEqual(['crm:ann']);
+    expect(then(tool({ [name]: value, API_KEY: 'bob-key' }))).toEqual(['crm:ann', 'crm:bob']);
+    expect(then(tool({ [name]: `${value}2` }))).toEqual(['crm:bob']);
+  });
+
+  it('knows a key in a variable passed to a command', () => {
+    const first = stdio(['docker', 'run', '-e', 'GITHUB_PAT=ann-pat', 'crm']);
+    expect(peopleOf(withSuppliers(recorded([first], ['ann']), {
+      environment: { mcp: [stdio([...first.command, '--fast'])] },
+    }, 'bob'))).toEqual(['crm:ann']);
+  });
+
+  it('keeps a skill\'s key with its supplier when a plain value beside it changes', () => {
+    const skill = (REGION) => ({ runtime: { skillEnv: { repo: { env: { GITHUB_PAT: 'ann-pat', REGION } } } } });
+    const saved = { ...skill('a'), suppliedBy: [{ key: 'runtime.skillEnv.repo', by: 'ann' }] };
+    expect(withSuppliers(saved, skill('b'), 'bob').suppliedBy).toEqual([{ key: 'runtime.skillEnv.repo', by: 'ann' }]);
+  });
+
+  it('reads many entries that share one key quickly', () => {
+    const many = (note) => ({ runtime: { skillEnv: Object.fromEntries(Array.from({ length: 3000 }, (_, at) => [`s${at}`, { KEY: 'shared-key', note }])) } });
+    const started = Date.now();
+    withSuppliers(many('a'), many('b'), 'bob');
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('leaves a separate tool its own supplier when only a plain value is the same', () => {
@@ -131,6 +170,7 @@ describe('whose each key in an agent\'s settings is', () => {
     expect(withoutSettings(config, (by) => by === 'ann')).toEqual({
       config: { runtime: { runtimeType: 'webhook', webhookSecret: 'old' }, environment: { model: 'm', mcp: [{ name: 'one' }] } },
       ended: ['webhook', 'keys'],
+      alsoIn: [],
     });
     expect(withoutSettings(config, (by) => !by).ended).toEqual(['keys']);
     expect(config.runtime.webhookUrl).toBe('https://a.example.com');
