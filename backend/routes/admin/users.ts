@@ -22,6 +22,8 @@ const { HOSTED_MCP_TYPE } = require('../../services/connectionRemovalService');
 const { deleteOpeningsFor } = require('../../repositories/recordChainRepository');
 const AccountDeletion = require('../../models/AccountDeletion');
 const { candidatePodIdsOf } = require('../../services/soloPodService');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { connectionsToAnnounceFor } = require('../../services/departedConnections');
 const { logOutboundFailure, smtp2goReason } = require('../../utils/safeErrorLog');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { cancelSubscriptionForDeletion } = require('../../services/billingService');
@@ -435,11 +437,16 @@ router.delete('/:userId', adminWriteLimiter, auth, adminAuth, async (req: any, r
       try {
         // soloPodsDue: the sweep deletes the pods nobody else used (F718), and
         // memoryDue: then the memory of agents that only worked with them (F722).
-        // The pods to check go in the same write, so no receipt is without
-        // them and no membership is removed before they're saved.
+        // connectionsDue: every connection and provider key of theirs ends.
+        // The pods to check, and the connections whose pods will be told, go in
+        // the same write, so no receipt is without them and no membership or
+        // grant ends before they're saved.
         const soloPodIds = await candidatePodIdsOf(String(target._id));
+        const connectionsToAnnounce = await connectionsToAnnounceFor(String(target._id));
         await AccountDeletion.updateOne({ _id: target._id },
-          { $setOnInsert: { createdAt: new Date(), soloPodsDue: true, memoryDue: true, soloPodIds } },
+          { $setOnInsert: {
+            createdAt: new Date(), soloPodsDue: true, memoryDue: true, connectionsDue: true, soloPodIds, connectionsToAnnounce,
+          } },
           { upsert: true });
       } catch (error) {
         await User.updateOne({ _id: target._id, accountDeletionRequestedAt: claimedAt }, { $unset: { accountDeletionRequestedAt: 1 } });

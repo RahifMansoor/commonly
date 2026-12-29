@@ -18,7 +18,7 @@ const externalFeedService = require('../../services/externalFeedService');
 const mongoose = require('mongoose');
 const { logOutboundFailure } = require('../../utils/safeErrorLog');
 const {
-  storeFeedTokens, readFeedAccessToken, hasFeedAccessToken,
+  storeFeedTokens, dropFeedRefreshToken, readFeedAccessToken, hasFeedAccessToken,
 } = require('../../services/feedCredentials');
 
 let PGPod = null;
@@ -189,8 +189,11 @@ const adminWriteLimiter = rateLimit({
  * ref still resolves (`services/feedCredentials`).
  */
 const hasTypedOrStoredAccessToken = async (typed: unknown, existing: any): Promise<boolean> => (
-  Boolean(String(typed || '').trim()) || hasFeedAccessToken(existing?.config)
+  typedToken(typed) || hasFeedAccessToken(existing?.config)
 );
+
+/** A token of spaces is stored as none, so it changes nothing. */
+const typedToken = (typed: unknown): boolean => Boolean(String(typed || '').trim());
 
 /**
  * The row's config without the token fields. Credentials are stored through
@@ -260,14 +263,19 @@ const upsertXIntegration = async ({
     : [];
   // The secrets are keyed by the row's id, so a new row's id is minted first.
   const integrationId = xIntegration?._id || new mongoose.Types.ObjectId();
-  const refs = await storeFeedTokens(String(integrationId), 'x', { accessToken, refreshToken });
+  const refs = await storeFeedTokens(String(integrationId), 'x', { accessToken, refreshToken }, null);
+  // A new access token on its own replaces the whole sign-in, so the old one's
+  // refresh token and expiry go with it.
+  const replacesSignIn = typedToken(accessToken) && !typedToken(refreshToken);
+  const replacedRefs = { feedRefreshTokenRef: replacesSignIn ? xIntegration?.config?.feedRefreshTokenRef : undefined };
   const nextConfig = {
     ...configWithoutTokens(xIntegration?.config),
+    ...(replacesSignIn ? { feedRefreshTokenRef: undefined } : {}),
     ...refs,
     accessToken: undefined,
     refreshToken: undefined,
     tokenType: tokenType || xIntegration?.config?.tokenType || 'bearer',
-    tokenExpiresAt: tokenExpiresAt || xIntegration?.config?.tokenExpiresAt || null,
+    tokenExpiresAt: tokenExpiresAt || (replacesSignIn ? null : xIntegration?.config?.tokenExpiresAt) || null,
     oauthScopes: normalizedScopes.length ? normalizedScopes : (xIntegration?.config?.oauthScopes || []),
     username,
     userId,
@@ -301,6 +309,8 @@ const upsertXIntegration = async ({
     xIntegration.config = nextConfig;
     xIntegration.status = enabled ? 'connected' : 'disconnected';
     xIntegration.isActive = enabled;
+    // Whoever's sign-in the feed runs on owns it, so it ends with their account.
+    if (typedToken(accessToken)) xIntegration.createdBy = requesterId;
     await xIntegration.save();
   } else {
     xIntegration = await Integration.create({
@@ -313,6 +323,8 @@ const upsertXIntegration = async ({
       createdBy: requesterId,
     });
   }
+  // After the row let go of it: a row pointing at a deleted token can't sync.
+  await dropFeedRefreshToken(replacedRefs);
 
   return xIntegration;
 };
@@ -660,7 +672,7 @@ router.post('/instagram', adminWriteLimiter, auth, adminAuth, async (req: any, r
       return res.status(400).json({ error: 'Username, igUserId, and accessToken are required' });
     }
     const integrationId = instagramIntegration?._id || new mongoose.Types.ObjectId();
-    const refs = await storeFeedTokens(String(integrationId), 'instagram', { accessToken });
+    const refs = await storeFeedTokens(String(integrationId), 'instagram', { accessToken }, null);
 
     if (instagramIntegration) {
       // Update existing
@@ -677,6 +689,7 @@ router.post('/instagram', adminWriteLimiter, auth, adminAuth, async (req: any, r
       };
       instagramIntegration.status = enabled ? 'connected' : 'disconnected';
       instagramIntegration.isActive = enabled;
+      if (typedToken(accessToken)) instagramIntegration.createdBy = userId;
       await instagramIntegration.save();
     } else {
       // Create new

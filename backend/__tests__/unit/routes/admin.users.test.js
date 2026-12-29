@@ -4,6 +4,10 @@ jest.mock('../../../repositories/recordChainRepository', () => ({ deleteOpenings
 jest.mock('../../../models/AccountDeletion', () => ({ updateOne: jest.fn().mockResolvedValue({}) }));
 // F718: the pods to check go into the receipt in the same write.
 jest.mock('../../../services/soloPodService', () => ({ candidatePodIdsOf: jest.fn().mockResolvedValue(['pod-a']) }));
+// Likewise the connections whose pods are told they ended.
+jest.mock('../../../services/departedConnections', () => ({
+  connectionsToAnnounceFor: jest.fn().mockResolvedValue([{ connectionId: 'c-1', type: 'slack', podIds: ['pod-a'] }]),
+}));
 jest.mock('../../../services/adminUserMutationService', () => ({
   withAdminUserMutation: (_actor, operation) => operation(() => {}),
   AdminUserMutationError: class extends Error {},
@@ -168,6 +172,7 @@ describe('admin users routes', () => {
     expect(AccountDeletion.updateOne).toHaveBeenCalledWith({ _id: target._id }, {
       $setOnInsert: {
         createdAt: expect.any(Date), soloPodsDue: true, soloPodIds: ['pod-a'], memoryDue: true,
+        connectionsDue: true, connectionsToAnnounce: [{ connectionId: 'c-1', type: 'slack', podIds: ['pod-a'] }],
       },
     }, { upsert: true });
     expect(AccountDeletion.updateOne.mock.invocationCallOrder[0]).toBeLessThan(User.findOneAndDelete.mock.invocationCallOrder[0]);

@@ -1067,6 +1067,15 @@
       "agentMcpOnly": "{{name}} won't hear this mention. It only reads the pod when someone opens it in its app, or once its owner connects it with the computer setup command.",
       "agentNotConnectedOwner": "You haven't connected {{name}} yet, so it won't see this until it runs.",
       "mentionUnanswered": "{{name}} didn't answer this and may be offline. Ask again later, or ask someone else in the pod.",
+      "connectionEnded": "{{name}} is no longer connected to this pod, because the person who connected it deleted their account.",
+      "ingestTokenEnded": "An incoming-message token on {{name}} stopped working, because the person who made it deleted their account.",
+      "chatTokenEnded": "Agents here can no longer read the {{name}} group, because the person who saved its access token deleted their account. The connector stays, and its owner can add a new token.",
+      "feedTokenEnded": "The {{name}} feed stopped, because the person who saved its access token deleted their account. It starts again once a new token is saved.",
+      "botIdEnded": "The {{name}} connector here needs a new bot ID, because the person who entered it deleted their account. Until then it can't answer commands in the group, and agents can't read the group.",
+      "appInstallEnded": "{{name}} can no longer use this pod, because the person who installed it deleted their account. Install it again if you still need it.",
+      "inviteLinksEnded": "Some invite links to this pod stopped working, because the person who made them deleted their account. Make a new one if you still need it.",
+      "agentWebhookEnded": "{{name}} no longer gets this pod's events at its webhook, because the person who added it deleted their account. Its owner can add a new one.",
+      "agentKeysEnded": "A key or tool in {{name}}'s settings stopped working, because the person who added it deleted their account. Its owner can add a new one.",
       "taskClaimedVerb": "claimed"
     },
     "claimRun": {

@@ -132,6 +132,29 @@ export async function removeGithubGigBinding(key: GithubGigBindingKey): Promise<
   await githubGigBindingStore().removeWhere(keyFilter(key));
 }
 
+type FoundBinding = GithubGigBindingKey & { podId?: unknown; createdBy?: unknown };
+
+/**
+ * Every binding on these App installations, and every one this person made. pg
+ * has no column filter for the maker, and refuses the unbind until step 4.
+ */
+export async function findGithubGigBindingsOf(
+  { installationIds, createdBy }: { installationIds: string[]; createdBy?: string },
+): Promise<FoundBinding[]> {
+  const either = [
+    ...(installationIds.length ? [{ installationId: { $in: installationIds } }] : []),
+    ...(createdBy ? [{ createdBy }] : []),
+  ];
+  if (!either.length) return [];
+  const mode = storeMode(NAME);
+  if (mode === 'mongo') return GithubGigBinding.find({ $or: either }).lean() as unknown as Promise<FoundBinding[]>;
+  if (mode === 'pg') {
+    return installationIds.length
+      ? githubGigBindingStore().findWhere({ installationId: { $in: installationIds } }) as unknown as Promise<FoundBinding[]> : [];
+  }
+  return githubGigBindingStore().findPageMongo({ $or: either }, { limit: 1000 }) as unknown as Promise<FoundBinding[]>;
+}
+
 /**
  * The bound pod's binding for one webhook delivery, as `{ _id, podId }` or
  * null. mongo makes the pre-step-2 `findOne(key).select('podId').lean()`.

@@ -27,58 +27,20 @@ import {
 import {
   deleteMemoryThatGoes, identitiesWithMemoryInstalledBy, type PodCheck,
 } from './agentMemoryRetention';
+import {
+  connectionsToAnnounceFor, removeOwnedConnections, removeOwnedProviderKeys, removeTokensTheyMade,
+} from './departedConnections';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { pool } = require('../config/db-pg');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const Integration = require('../models/Integration');
+const AgentEvent = require('../models/AgentEvent');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const Message = require('../models/Message');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const Summary = require('../models/Summary');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { HOSTED_MCP_TYPE, removeConnection, removeGithubAppRepositoryConnection } = require('./connectionRemovalService');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { endOwnerGrants, revokeConnectionGrants, SYSTEM_REVOKER } = require('./roomGrantService');
-
-/**
- * A deleted person's hosted connections go too: grants, then the token is
- * revoked at the vendor, then the stored material is removed, in the same
- * order a person's own removal runs (connectionRemovalService). Every row gets
- * its attempt even when an earlier one failed. A connection that can't finish
- * this round (the vendor refused or threw, or a token write held the row)
- * makes this throw once all rows have been tried, so the receipt is retried
- * next round. Their GitHub App repository rows go after (F664).
- */
-const removeOwnedConnections = async (userId: string): Promise<void> => {
-  const rows = await Integration.find({ type: HOSTED_MCP_TYPE, createdBy: userId });
-  const unfinished: string[] = [];
-  for (const connection of rows) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const result = await removeConnection({ connection, removedBy: SYSTEM_REVOKER, revokeGrants: revokeConnectionGrants });
-      if (!result.removed) unfinished.push(`${String(connection._id)}:${result.code}`);
-    } catch (error) {
-      unfinished.push(`${String(connection._id)}:${(error as Error)?.name || 'Error'}`);
-    }
-  }
-  // F664: their GitHub App repository connections go through the same removal
-  // the integrations route runs for one: the owner's grants on the row end,
-  // then the row is deleted, both scoped to this owner. A row someone else
-  // took over since the read is left alone.
-  const githubRows = await Integration.find({ type: 'github-app', createdBy: userId });
-  for (const connection of githubRows) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await removeGithubAppRepositoryConnection({
-        connection, removedBy: SYSTEM_REVOKER, revokeGrants: revokeConnectionGrants,
-      });
-    } catch (error) {
-      unfinished.push(`${String(connection._id)}:${(error as Error)?.name || 'Error'}`);
-    }
-  }
-  if (unfinished.length) throw new Error(`connections not removed yet: ${unfinished.join(', ')}`);
-};
+const { endOwnerGrants } = require('./roomGrantService');
 
 export class AccountDeletionError extends Error {
   constructor(public status: number, public code: string, message: string) {
@@ -180,6 +142,8 @@ const revokeOwnedAccess = async (userId: string): Promise<void> => {
     { installedBy: userId, status: 'active' },
     { $set: { status: 'paused' } },
   );
+  // The agent stays; how its last turn on their computer ended does not.
+  await User.updateMany({ isBot: true, 'botMetadata.ownerUserId': userId }, { $set: { lastTurn: null } });
   await DeviceAuthorization.deleteMany({ userId });
   await OAuthLoginState.deleteMany({ userId });
   // F765 (ADR-038 §8): the hand-back snapshots of their agents' work, stored
@@ -417,13 +381,17 @@ const establishCleanupReceipt = async (user: IUser, releaseOnBillingFailure = tr
       }
       throw error;
     }
-    // F718: the pods to check go in with the receipt, in one write, so a
-    // receipt never exists without them. A failed read leaves no receipt, and
-    // nothing has been revoked yet: the request fails, and the stranded
-    // recovery in the sweep tries again with every membership still in place.
+    // F718: the pods to check, and the connections whose pods will be told, go
+    // in with the receipt, in one write, so a receipt never exists without
+    // them. A failed read leaves no receipt, and nothing has been revoked yet:
+    // the request fails, and the stranded recovery in the sweep tries again
+    // with every membership still in place.
     const soloPodIds = await candidatePodIdsOf(userId);
+    const connectionsToAnnounce = await connectionsToAnnounceFor(userId);
     await AccountDeletion.updateOne({ _id: userId },
-      { $setOnInsert: { createdAt: new Date(), soloPodsDue: true, memoryDue: true, soloPodIds } }, { upsert: true });
+      { $setOnInsert: {
+        createdAt: new Date(), soloPodsDue: true, memoryDue: true, connectionsDue: true, soloPodIds, connectionsToAnnounce,
+      } }, { upsert: true });
   }
 };
 
@@ -438,6 +406,16 @@ const ACCOUNT_DELETION_DUE_SLOTS = ACCOUNT_DELETION_SWEEP_BATCH / 2;
 export const SOLO_POD_RETRY_BACKOFF_MS = 5 * 60 * 1000;
 const SWEEP_LEASE_ID = 'account-deletion-sweep';
 const SWEEP_LEASE_MS = 120_000;
+
+// A greeting still waiting for someone who has left would make an agent welcome
+// a person who isn't there. Only for a day: no request that could queue one
+// outlives that, and the lookup has no index.
+const dropWaitingGreetings = async (userId: string): Promise<void> => {
+  const recent = await AccountDeletion.exists({
+    _id: userId, connectionsDue: true, createdAt: { $gt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+  });
+  if (recent) await AgentEvent.deleteMany({ type: 'first_contact', status: 'pending', 'payload.userId': userId });
+};
 
 /** Bounded, fair retries retain intents until all late producers are fenced. */
 export const sweepAccountDeletions = async (): Promise<void> => {
@@ -543,6 +521,9 @@ export const sweepAccountDeletions = async (): Promise<void> => {
         // This also catches a connection created after the receipt by a
         // request that was already past auth when the account was marked.
         () => removeOwnedConnections(userId),
+        () => removeOwnedProviderKeys(userId),
+        () => removeTokensTheyMade(userId),
+        () => dropWaitingGreetings(userId),
         // The pod offers run in their own pass, below.
       ];
       let failed = false;

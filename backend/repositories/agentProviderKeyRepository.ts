@@ -159,6 +159,19 @@ export async function findProviderKeyBySecretRef(
 }
 
 /**
+ * Every binding a person holds, for the end of their account. Reads Mongo in
+ * mongo, dual and pg-read, so a lagging Postgres row can't hide a key. pg
+ * refuses until step 4, as `clearProviderKey`, which each one goes to next.
+ */
+export async function findProviderKeysOfOwner(ownerUserId: string): Promise<ProviderKeyRow[]> {
+  refuseInPg('findProviderKeysOfOwner');
+  if (storeMode(NAME) === 'mongo') {
+    return AgentProviderKey.find({ ownerUserId }).lean() as unknown as Promise<ProviderKeyRow[]>;
+  }
+  return providerKeyStore().findPageMongo({ ownerUserId }, { limit: 1000 }) as unknown as Promise<ProviderKeyRow[]>;
+}
+
+/**
  * The remove: bumps the generation and clears the key's fields, atomically,
  * returning the binding as it was (null when there is none), so the caller
  * deletes exactly the secret this generation named. Never inserts.

@@ -43,6 +43,15 @@ const SYSTEM_NOTICE_KEYS: Record<string, string> = {
   'run-request-refused': 'runRequestRefused',
   'run-request-declined': 'runRequestDeclined',
   'run-request-ended': 'runRequestEnded',
+  'connection-ended': 'connectionEnded',
+  'ingest-token-ended': 'ingestTokenEnded',
+  'chat-token-ended': 'chatTokenEnded',
+  'feed-token-ended': 'feedTokenEnded',
+  'bot-id-ended': 'botIdEnded',
+  'app-install-ended': 'appInstallEnded',
+  'invite-links-ended': 'inviteLinksEnded',
+  'agent-webhook-ended': 'agentWebhookEnded',
+  'agent-keys-ended': 'agentKeysEnded',
 };
 
 export const MessageMarkdownImage = ({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>) => {
@@ -742,8 +751,10 @@ const V2MessageRow: React.FC<V2MessageRowProps> = ({ message, introConnectedNow 
           src={message.user?.profile_picture || undefined}
           size="sm"
           tone="flat"
-          // The decline line is the owner's, a person; the others speak for an agent.
-          kind={noticeKey === 'runRequestDeclined' ? 'human' : 'agent'}
+          // The decline line is the owner's, a person; an ended connection is no
+          // agent either; the others speak for an agent.
+          kind={['runRequestDeclined', 'connectionEnded', 'ingestTokenEnded', 'chatTokenEnded', 'feedTokenEnded', 'botIdEnded',
+            'appInstallEnded', 'inviteLinksEnded'].includes(noticeKey) ? 'human' : 'agent'}
           seed={message.user_id || undefined}
         />
         <span className="v2-system-action-line__notice">

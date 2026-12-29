@@ -10,7 +10,7 @@ jest.mock('../../../config/socket', () => ({
 }));
 
 const {
-  emitNotConnectedLine, emitOfflineLine, emitPausedLine, emitRemovedLine, emitStoppedLine, emitSystemActionLine,
+  emitConnectionEndedLine, emitNotConnectedLine, emitOfflineLine, emitPausedLine, emitRemovedLine, emitStoppedLine, emitSystemActionLine,
   hasOfflineLineSince, hasPausedLineSince, hasRemovedLineSince, hasStoppedLineSince,
   emitUnsandboxedPodLine, hasUnsandboxedLineSince,
 } = require('../../../services/systemActionLineService');
@@ -41,6 +41,69 @@ it('persists one structured system row and broadcasts the same line without a wa
     payload: expect.objectContaining({ action: 'task-claimed', taskId: 'TASK-406' }),
     user: expect.objectContaining({ username: 'forge-agent', profile_picture: '/avatars/forge.png', isBot: true }),
   }));
+});
+
+it('says a connection ended without naming the person, and skips a pod Postgres does not have', async () => {
+  const line = { podId: 'pod-1', userId: 'user-1', label: 'Slack', connectionId: 'conn-1' };
+  mockQuery.mockResolvedValueOnce({ rows: [] }); // not posted yet
+  await emitConnectionEndedLine(line);
+  const [, params] = mockQuery.mock.calls[1];
+  expect(params.slice(0, 3)).toEqual(['pod-1', 'user-1',
+    'Slack is no longer connected to this pod, because the person who connected it deleted their account.']);
+  expect(JSON.parse(params[3])).toEqual({ kind: 'system-action', action: 'connection-ended', actorName: 'Slack', connectionId: 'conn-1' });
+  expect(mockEmit).toHaveBeenCalledWith('newMessage', expect.objectContaining({
+    user: expect.objectContaining({ username: 'Deleted user' }),
+  }));
+
+  mockQuery.mockResolvedValueOnce({ rows: [] }).mockRejectedValueOnce(Object.assign(new Error('fk'), { code: '23503' }));
+  await expect(emitConnectionEndedLine(line)).resolves.toBeUndefined();
+  mockQuery.mockRejectedValueOnce(new Error('down'));
+  await expect(emitConnectionEndedLine(line)).rejects.toThrow('down');
+});
+
+it.each([
+  ['ingest-token-ended', 'An incoming-message token on Slack stopped working'],
+  ['chat-token-ended', 'Agents here can no longer read the Slack group'],
+  ['feed-token-ended', 'The Slack feed stopped'],
+  ['bot-id-ended', 'The Slack connector here needs a new bot ID'],
+  ['app-install-ended', 'Slack can no longer use this pod'],
+  ['invite-links-ended', 'Some invite links to this pod stopped working'],
+  ['agent-webhook-ended', 'Slack no longer gets this pod\'s events at its webhook'],
+  ['agent-keys-ended', 'A key or tool in Slack\'s settings stopped working'],
+])('says %s once, in its own words', async (action, text) => {
+  const line = { podId: 'pod-1', userId: 'user-1', label: 'Slack', connectionId: 'conn-1', action };
+  mockQuery.mockResolvedValueOnce({ rows: [] });
+  await emitConnectionEndedLine(line);
+  expect(mockQuery.mock.calls[0][1]).toEqual(['pod-1', 'user-1', 'conn-1', action]);
+  expect(mockQuery.mock.calls[1][1][2]).toContain(text);
+  expect(JSON.parse(mockQuery.mock.calls[1][1][3]).action).toBe(action);
+  mockQuery.mockClear();
+  mockQuery.mockResolvedValueOnce({ rows: [{}] });
+  await emitConnectionEndedLine(line);
+  expect(mockQuery).toHaveBeenCalledTimes(1);
+});
+
+it('says a connection ended once for each connection, however often it is asked', async () => {
+  const { newDb } = require('pg-mem');
+  const db = newDb();
+  db.public.none(`CREATE TABLE messages (
+    id SERIAL PRIMARY KEY, pod_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    content TEXT NOT NULL, message_type TEXT NOT NULL, payload JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  const { Pool } = db.adapters.createPg();
+  const pool = new Pool();
+  mockQuery.mockImplementation((sql, params) => pool.query(sql, params));
+  try {
+    const line = { podId: 'pod-1', userId: 'user-1', label: 'Slack', connectionId: 'conn-1' };
+    for (const next of [line, line, { ...line, connectionId: 'conn-2' }, { ...line, podId: 'pod-2' }, { ...line, userId: 'user-2' }, line]) {
+      await emitConnectionEndedLine(next);
+    }
+    const { rows } = await pool.query('SELECT pod_id FROM messages ORDER BY id');
+    expect(rows.map((row) => row.pod_id)).toEqual(['pod-1', 'pod-1', 'pod-2', 'pod-1']);
+  } finally {
+    await pool.end();
+  }
 });
 
 it('executes the INSERT and reads the table-generated identity, timestamp and JSON payload back', async () => {

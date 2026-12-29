@@ -118,6 +118,7 @@ const upsertEncrypted = async (
   spec: ConnectorSecretKindSpec,
   encrypted: Pick<IConnectorSecret, 'ciphertext' | 'iv' | 'tag' | 'keyId'>,
   writeGeneration?: number,
+  suppliedBy?: string | null,
 ): Promise<IConnectorSecret> => {
   // The filter carries `kind` as well as `integrationId`, on BOTH the upsert and
   // the retry. Filtered on `integrationId` alone the second kind does not
@@ -136,7 +137,13 @@ const upsertEncrypted = async (
       ],
     };
   const update = {
-    $set: { provider: spec.provider, ...encrypted, ...(writeGeneration === undefined ? {} : { writeGeneration }) },
+    $set: {
+      provider: spec.provider,
+      ...encrypted,
+      ...(writeGeneration === undefined ? {} : { writeGeneration }),
+      ...(suppliedBy ? { suppliedBy } : {}),
+    },
+    ...(suppliedBy === null ? { $unset: { suppliedBy: 1 } } : {}),
   };
   try {
     return await ConnectorSecret.findOneAndUpdate(
@@ -163,15 +170,21 @@ export class ConnectorSecretStaleWrite extends Error {
   }
 }
 
+/**
+ * `suppliedBy` names the person whose token this is when they don't own the
+ * connector, and null says it's the owner's. Left out, the record stays as it
+ * is, for a refresh of the same sign-in.
+ */
 export const put = async (
   integrationId: string,
   spec: ConnectorSecretKindSpec,
   material: string,
   writeGeneration?: number,
+  suppliedBy?: string | null,
 ): Promise<string> => {
   if (!material) throw new ConnectorSecretConfigurationError('Connector secret material must not be empty.');
   const secret = await upsertEncrypted(
-    asObjectId(integrationId), spec, encrypt(material, parseKeyRing()), writeGeneration,
+    asObjectId(integrationId), spec, encrypt(material, parseKeyRing()), writeGeneration, suppliedBy,
   );
   return String(secret._id);
 };

@@ -146,6 +146,20 @@ describe('Self-serve account deletion', () => {
     expect(await events().countDocuments({ userId: other._id })).toBe(0);
   });
 
+  it('clears the last turn report of the agents the person owned, and nobody else\'s', async () => {
+    const [user, other] = [await makeUser(), await makeUser()];
+    const lastTurn = { harness: 'goose', version: '1.59.0', outcome: 'failed', reason: null, at: new Date() };
+    const agentOf = (owner) => makeUser({ isBot: true, lastTurn, botMetadata: { agentName: 'maya', ownerUserId: owner._id } });
+    const [mine, theirs] = [await agentOf(user), await agentOf(other)];
+
+    await deletion(app, issueSessionToken(user)).expect(204);
+
+    const kept = await User.findById(mine._id).select('+lastTurn').lean();
+    expect(kept.botMetadata.agentName).toBe('maya');
+    expect(kept.lastTurn).toBeNull();
+    expect((await User.findById(theirs._id).select('+lastTurn').lean()).lastTurn).toMatchObject({ outcome: 'failed' });
+  });
+
   it('deletes their own agents\' turn usage on both delete paths, in a pod that stays, and nobody else\'s', async () => {
     const user = await makeUser();
     const other = await makeUser();

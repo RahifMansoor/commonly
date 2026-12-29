@@ -1,5 +1,35 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 
+/**
+ * A connection that was on when its person left, or someone else's connector
+ * with a token or a bot id of theirs on it. Also a pod whose invite links they made
+ * (`pod-invite`, with the pod's id), an app they installed in one
+ * (`app-install`, with the installation's id) and an agent in whose settings
+ * they put a key (`agent-settings`, with the installation's id). Ids and types
+ * only.
+ */
+export interface IConnectionToAnnounce {
+  connectionId: string;
+  type: string;
+  // A connected tool's catalogue id, for its name in the line.
+  entryId?: string;
+  podIds: string[];
+  // The site-wide feed: the admins are told too.
+  siteWide?: boolean;
+  // Set when the connector is someone else's and only tokens on it were theirs.
+  secretIds?: string[];
+  // Those tokens did nothing in the pod, so only the connector's owner is told.
+  tokenIdle?: boolean;
+  // Someone else's GroupMe connector with a bot id they entered.
+  botId?: boolean;
+  // What stopped in an agent's settings: 'webhook', 'keys' or both.
+  settings?: string[];
+  // Someone else's connector with ingest tokens they made.
+  ingestTokens?: boolean;
+  // Written just before the owner's email goes out, so it's never sent twice.
+  ownerToldAt?: Date;
+}
+
 // Minimal durable deletion intent. Retain the opaque identity after User is
 // gone so an upload already in flight cannot strand bytes on a cleanup error.
 // No email, profile, password or token material belongs on this record.
@@ -41,6 +71,15 @@ interface IAccountDeletion extends Document {
   memoryCleanAt?: Date;
   // When the memory pass finished, after the pods. Later rounds skip it.
   memoryCheckedAt?: Date;
+  // Set only on receipts written since every connection type and provider key
+  // ends with the account. Connections left by earlier deletions stay as they
+  // are until they are handled on their own.
+  connectionsDue?: boolean;
+  // The connections that were on when they left and the pods each one reached,
+  // saved before any membership or grant ends, because either can be how a
+  // connection reached a pod. Each comes off once its pods have been told, and
+  // the list goes when it's empty.
+  connectionsToAnnounce?: IConnectionToAnnounce[];
   // F819: when the recaps of the pods they wrote in were first deleted, and
   // when the one later pass for a late-saved recap ran. Both once, so no later
   // round takes a recap written since.
@@ -61,6 +100,23 @@ const schema = new Schema<IAccountDeletion>({
   soloPodsDeleted: { type: [String], default: undefined },
   memoryCleanAt: { type: Date },
   memoryCheckedAt: { type: Date },
+  connectionsDue: { type: Boolean },
+  connectionsToAnnounce: {
+    type: [new Schema<IConnectionToAnnounce>({
+      connectionId: { type: String, required: true },
+      type: { type: String, required: true },
+      entryId: { type: String },
+      podIds: { type: [String], default: [] },
+      siteWide: { type: Boolean },
+      secretIds: { type: [String], default: undefined },
+      tokenIdle: { type: Boolean },
+      botId: { type: Boolean },
+      settings: { type: [String], default: undefined },
+      ingestTokens: { type: Boolean },
+      ownerToldAt: { type: Date },
+    }, { _id: false })],
+    default: undefined,
+  },
   recapsDeletedAt: { type: Date },
   recapsSweptAt: { type: Date },
 });

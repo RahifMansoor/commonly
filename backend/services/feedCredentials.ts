@@ -71,24 +71,36 @@ export const takeFeedTokens = (
  * set on its config. A blank token writes nothing, so a caller that supplies only
  * an access token keeps the refresh ref already on the row. The store upserts on
  * `(integrationId, kind)`, so a rotation returns the same ref it replaces.
+ * `suppliedBy` is who saved them when that isn't the row's owner, null when it
+ * is, and left out by the sync's refresh, which changes nobody's sign-in.
  */
 export const storeFeedTokens = async (
   integrationId: string,
   type: string,
   tokens: FeedTokens,
+  suppliedBy?: string | null,
 ): Promise<FeedRefs> => {
   const kinds = FEED_KINDS[type];
   if (!kinds) return {};
   const refs: FeedRefs = {};
   const accessToken = material(tokens.accessToken);
   if (accessToken) {
-    refs.feedAccessTokenRef = await connectorSecrets.put(integrationId, kinds.access, accessToken);
+    refs.feedAccessTokenRef = await connectorSecrets.put(integrationId, kinds.access, accessToken, undefined, suppliedBy);
   }
   const refreshToken = material(tokens.refreshToken);
   if (refreshToken && kinds.refresh) {
-    refs.feedRefreshTokenRef = await connectorSecrets.put(integrationId, kinds.refresh, refreshToken);
+    refs.feedRefreshTokenRef = await connectorSecrets.put(integrationId, kinds.refresh, refreshToken, undefined, suppliedBy);
   }
   return refs;
+};
+
+/**
+ * Delete the row's refresh token. For a save that types a new access token with
+ * no refresh token of its own: the stored one belongs to the sign-in it
+ * replaces, and using it would bring that sign-in back.
+ */
+export const dropFeedRefreshToken = async (config: FeedRefs | null | undefined): Promise<void> => {
+  await connectorSecrets.revoke(String(config?.feedRefreshTokenRef || '').trim() || undefined);
 };
 
 const readRef = async (ref: unknown): Promise<string | undefined> => {
@@ -137,6 +149,7 @@ module.exports = {
   isFeedType,
   takeFeedTokens,
   storeFeedTokens,
+  dropFeedRefreshToken,
   readFeedAccessToken,
   readFeedRefreshToken,
   hasFeedAccessToken,

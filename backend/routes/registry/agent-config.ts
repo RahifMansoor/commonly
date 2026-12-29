@@ -54,6 +54,7 @@ const requestedRuntimeOver = (requested: any, existingConfig: any, isInstanceAdm
   return { ...stored, ...requested };
 };
 const { assertAgentRuntimeMayJoinPod } = require('../../services/outsiderGrantAgentJoinPolicy');
+const { withSuppliers } = require('../../services/runtimeSettingSuppliers');
 const { runtimeControlRefusal } = require('../../services/runtimeControlValidation');
 const { configRunsInProcess, hostedEngineInEffect, readHostedConfig } = require('../../services/hostedEngine');
 const { logInstallRefusal } = require('../../services/installRefusalLog');
@@ -365,7 +366,7 @@ agentConfigRouter.patch('/pods/:podId/agents/:name', auth, async (req: any, res:
           }
           nextConfig.runtime = runtimeConfig;
         }
-        targetInstallation.config = new Map(Object.entries(nextConfig));
+        targetInstallation.config = new Map(Object.entries(withSuppliers(existingConfig, nextConfig, userId)));
       }
       if (scopes) {
         targetInstallation.scopes = scopes;

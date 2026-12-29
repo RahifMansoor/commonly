@@ -1348,20 +1348,30 @@ router.patch('/:id', writeIntegrationsRateLimit, auth, async (req: AuthReq, res:
     // appended (or closed) since the read above. Only write the requested
     // top-level fields; a gates map still replaces that one field as before.
     let written = incoming;
+    // A token someone else saves on this connector goes with their account, so
+    // the store keeps whose it is. The connector stays its maker's.
+    const suppliedBy = integration.createdBy?.toString() === requesterId ? null : requesterId;
     if (incoming && isFeedType(integration.type)) {
       // A supplied token is stored through connectorSecrets; the row takes the ref.
       const { rest, tokens } = takeFeedTokens(incoming);
-      written = { ...rest, ...await storeFeedTokens(String(integrationId), integration.type || '', tokens) };
+      written = { ...rest, ...await storeFeedTokens(String(integrationId), integration.type || '', tokens, suppliedBy) };
     }
     if (incoming && isChatTokenType(integration.type)) {
       const { rest, accessToken } = takeChatTokens(integration.type, incoming);
-      written = { ...rest, ...await storeGroupmeAccessToken(String(integrationId), accessToken) };
+      written = { ...rest, ...await storeGroupmeAccessToken(String(integrationId), accessToken, suppliedBy) };
     }
     if (incoming && written) {
       Object.keys(written).forEach((key) => {
         update[`config.${key}`] = key in incoming ? nextConfig[key] : written[key];
       });
       if (incoming.liveRelay === true) update['config.linkedUserId'] = req.user?.id;
+      // Posting as a GroupMe bot takes only its id, so the id goes with whoever
+      // entered it, like the token above.
+      if (integration.type === 'groupme' && 'botId' in incoming
+        && String(nextConfig.botId ?? '') !== String(currentConfig.botId ?? '')
+        && (suppliedBy || currentConfig.botIdSuppliedBy)) {
+        update['config.botIdSuppliedBy'] = suppliedBy;
+      }
     }
     if (podId !== undefined) update.podId = podId;
     if (typeof status === 'string') update.status = status;

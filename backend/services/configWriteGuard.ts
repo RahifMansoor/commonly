@@ -24,11 +24,12 @@
  *   hand-written engine or provision stamp is a record that no longer
  *   describes what happened. `schedule` is refused the same way: its one
  *   writer is the schedule route, which validates it and checks ownership.
+ *   `suppliedBy` records whose each key is (runtimeSettingSuppliers).
  */
 
 export const KERNEL_RUN_RUNTIME_TYPES: ReadonlySet<string> = new Set(['native', 'hosted']);
 
-const KERNEL_OWNED_CONFIG_KEYS: readonly string[] = ['hosted', 'schedule'];
+const KERNEL_OWNED_CONFIG_KEYS: readonly string[] = ['hosted', 'schedule', 'suppliedBy'];
 
 /** What the native runtime reads to decide what a turn costs and can do. */
 const KERNEL_RUN_COMPUTE_KEYS: readonly string[] = [

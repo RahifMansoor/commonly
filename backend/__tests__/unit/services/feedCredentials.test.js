@@ -140,6 +140,23 @@ describe('feed credentials are stored through connectorSecrets', () => {
     expect(await readFeedRefreshToken(after.config)).toBe('x-refresh-2');
   });
 
+  it('lets go of the OAuth refresh token when an admin types an access token over it', async () => {
+    await connectX();
+    const before = await rawRow('x');
+    const res = createRes();
+    await handlerFor('/x', 'post')({
+      userId: String(new mongoose.Types.ObjectId()),
+      body: { enabled: true, username: 'commonly', userId: 'x-user-1', accessToken: 'x-typed' },
+    }, res);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+
+    const after = await rawRow('x');
+    expect(await readFeedAccessToken(after.config)).toBe('x-typed');
+    expect(after.config.feedRefreshTokenRef).toBeUndefined();
+    expect(after.config.tokenExpiresAt).toBeNull();
+    expect(await ConnectorSecret.exists({ _id: before.config.feedRefreshTokenRef })).toBeNull();
+  });
+
   it('stores the Instagram token from the save form and keeps it on a blank re-save', async () => {
     const save = handlerFor('/instagram', 'post');
     const body = { enabled: true, username: 'commonly', igUserId: 'ig-1' };

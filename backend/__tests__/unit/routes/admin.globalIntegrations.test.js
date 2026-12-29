@@ -42,10 +42,11 @@ jest.mock('../../../services/feedCredentials', () => {
     store,
     storeFeedTokens: jest.fn(async (integrationId, type, { accessToken, refreshToken } = {}) => {
       const refs = {};
-      if (accessToken) { refs.feedAccessTokenRef = `ref-${type}-access`; store.set(refs.feedAccessTokenRef, accessToken); }
+      if (accessToken?.trim()) { refs.feedAccessTokenRef = `ref-${type}-access`; store.set(refs.feedAccessTokenRef, accessToken); }
       if (refreshToken && type === 'x') { refs.feedRefreshTokenRef = `ref-${type}-refresh`; store.set(refs.feedRefreshTokenRef, refreshToken); }
       return refs;
     }),
+    dropFeedRefreshToken: jest.fn(async (config) => { store.delete(config?.feedRefreshTokenRef); }),
     readFeedAccessToken: jest.fn((config) => read(config?.feedAccessTokenRef)),
     hasFeedAccessToken: jest.fn(async (config) => Boolean(await read(config?.feedAccessTokenRef))),
   };
@@ -277,13 +278,36 @@ describe('admin global integrations route', () => {
     expect(Integration.findOne).toHaveBeenCalledTimes(1);
     expect(Integration.create).not.toHaveBeenCalled();
     expect(stored.save).toHaveBeenCalled();
-    expect(feedCredentials.storeFeedTokens).toHaveBeenCalledWith('x-int-1', 'x', expect.objectContaining({ accessToken: undefined }));
+    expect(feedCredentials.storeFeedTokens).toHaveBeenCalledWith('x-int-1', 'x', expect.objectContaining({ accessToken: undefined }), null);
     expect(stored.config.feedAccessTokenRef).toBe('ref-x-access');
     expect(stored.config.feedRefreshTokenRef).toBe('ref-x-refresh');
     expect(feedCredentials.store.get('ref-x-access')).toBe('stored-x-token');
     expect(stored.config.username).toBe('commonly');
     expect(res.status).not.toHaveBeenCalledWith(400);
     expect(res.json).toHaveBeenCalledWith({ success: true, integration: stored });
+  });
+
+  it('a new X token typed on its own replaces the whole earlier sign-in', async () => {
+    const stored = {
+      _id: 'x-int-1',
+      type: 'x',
+      status: 'connected',
+      config: { feedAccessTokenRef: 'ref-x-access', feedRefreshTokenRef: 'ref-x-refresh', tokenExpiresAt: new Date() },
+      save: jest.fn().mockResolvedValue(undefined),
+    };
+    feedCredentials.store.set('ref-x-access', 'first-token');
+    feedCredentials.store.set('ref-x-refresh', 'first-refresh');
+    Integration.findOne.mockResolvedValueOnce(stored);
+
+    await getRouteHandler('/x', 'post')({
+      userId: 'admin-2',
+      body: { enabled: true, accessToken: 'second-token', username: 'commonly', userId: 'x-user-id' },
+    }, createRes());
+
+    expect(feedCredentials.store.get('ref-x-access')).toBe('second-token');
+    expect(feedCredentials.store.has('ref-x-refresh')).toBe(false);
+    expect(stored.config.feedRefreshTokenRef).toBeUndefined();
+    expect(stored.config.tokenExpiresAt).toBeNull();
   });
 
   it('the admin X save replaces the stored token when a new one is typed', async () => {
@@ -310,6 +334,30 @@ describe('admin global integrations route', () => {
     expect(stored.config.feedAccessTokenRef).toBe('ref-x-access');
     expect(feedCredentials.store.get('ref-x-access')).toBe('fresh-x-token');
     expect(res.json).toHaveBeenCalledWith({ success: true, integration: stored });
+  });
+
+  it.each([
+    ['/x', { username: 'commonly', userId: 'x-user-id' }],
+    ['/instagram', { username: 'commonly', igUserId: 'ig-1' }],
+  ])('a feed saved at %s belongs to whoever typed its token', async (path, fields) => {
+    const handler = getRouteHandler(path, 'post');
+    const stored = {
+      _id: 'feed-1', createdBy: 'admin-1', config: { feedAccessTokenRef: 'ref-owned' }, save: jest.fn().mockResolvedValue(undefined),
+    };
+    feedCredentials.store.set('ref-owned', 'stored-token');
+    Integration.findOne.mockResolvedValue(stored);
+
+    await handler({ userId: 'admin-2', body: { enabled: true, ...fields } }, createRes());
+    expect(stored.save).toHaveBeenCalledTimes(1);
+    expect(stored.createdBy).toBe('admin-1');
+
+    // Spaces store no token, so the feed still runs on the first admin's.
+    await handler({ userId: 'admin-2', body: { enabled: true, accessToken: '   ', ...fields } }, createRes());
+    expect(stored.createdBy).toBe('admin-1');
+
+    await handler({ userId: 'admin-2', body: { enabled: true, accessToken: 'fresh', ...fields } }, createRes());
+    expect(stored.save).toHaveBeenCalledTimes(3);
+    expect(stored.createdBy).toBe('admin-2');
   });
 
   it('a new admin X integration still needs a token', async () => {

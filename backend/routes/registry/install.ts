@@ -41,6 +41,7 @@ const { deriveAgentState } = require('../../services/agentStateService');
 const FirstContactService = require('../../services/firstContactService');
 const HostedRuntime = require('../../services/hostedRuntimeService');
 const HostedEngine = require('../../services/hostedEngine');
+const { withSuppliers } = require('../../services/runtimeSettingSuppliers');
 const { reservedAgentNameRefusal } = require('../../services/agentNameReservation');
 const { isOlderName } = require('../../services/agentNames');
 const { IDENTITY_COLLATION, PLACEHOLDER_AGENT_DESCRIPTION, installationIdentityFilter } = require('../../services/agentInstallationIdentity');
@@ -1105,13 +1106,21 @@ const installAgent = async (req: any, res: any, addition?: { alreadyInPod: Recor
       if (storedConfig.spendCapUsdPerDay !== undefined) installConfig.spendCapUsdPerDay = storedConfig.spendCapUsdPerDay;
     }
 
+    // Whose each webhook address and key in these settings is, so it can go with
+    // their account. An agent added to another pod brings its own record; an
+    // install takes none from the body and keeps what the stored row says.
+    const settingsBefore = addition ? installConfig
+      : (installConfig.runtime || installConfig.environment)
+        && (await AgentInstallation.rowInPod(agentName, podId, normalizedInstanceId))?.config;
+    const recordedConfig = withSuppliers(settingsBefore, installConfig, userId);
+
     const installationKey = { agentName: agentName.toLowerCase(), podId, instanceId: normalizedInstanceId };
     const previousRow = installsInProcess
       ? await AgentInstallation.rowInPod(agentName, podId, normalizedInstanceId)
       : null;
     const installation = await AgentInstallation.install(agentName, podId, {
       version: version || agent.latestVersion,
-      config: installConfig,
+      config: recordedConfig,
       scopes: grantedScopes,
       githubIssueWrite,
       installedBy: userId,
