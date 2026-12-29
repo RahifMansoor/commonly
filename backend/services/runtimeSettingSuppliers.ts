@@ -159,10 +159,11 @@ const signInsIn = (text: string): Held[] => [...text.matchAll(SIGN_IN)].flatMap(
  */
 const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   if (typeof value === 'string') {
-    // Settings written as JSON in one variable or argument.
-    if (/^\s*[{[]/.test(value)) {
+    // Settings written as JSON in one variable or argument, also as `--config={…}`.
+    const [, label, json] = /^(?:([^\s={[]+)=)?(\s*[{[][^]*)$/.exec(value) || [];
+    if (json) {
       try {
-        const inner = valuesIn(JSON.parse(value), name, open);
+        const inner = valuesIn(JSON.parse(json), label || name, open || VARIABLE_NAME.test(label || ''));
         if (inner.some(certaintyOf)) return inner;
       } catch { /* not JSON, or nested too deep to read: it's looked at as a text */ }
     }

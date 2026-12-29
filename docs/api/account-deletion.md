@@ -37,7 +37,8 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   uploads remain, except those in a pod the deletion removes, which go with the
   pod (below).
 - Authorized device-login and OAuth-login state rows for the human are removed.
-  Owned `AgentCredential` records and their descendants are revoked; machine
+  Owned `AgentCredential` records and their descendants are revoked, and open
+  sockets of the agents they were for are closed; machine
   registrations are removed. Agent credentials owned by other humans remain.
 - What the person's connect lines reported (F840: `agent_run_codes` and
   `agent_run_reports`) is deleted.
@@ -69,8 +70,10 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   under a name like `DB_PASSWORD` only counts under that name. A value with no
   name, or whose name doesn't say what it is, only counts within its own setting,
   unless it's a named one that looks like a key. An account's id, an email and a
-  package with its version aren't keys. A key inside JSON, an address or a longer
-  text is followed on its own, so editing the rest changes nothing. A setting with no secret goes by its address.
+  package with its version aren't keys. A key inside JSON or an address is
+  followed on its own, so editing the rest changes nothing. One in a
+  comma-separated list is only followed while the list stays the same. A setting
+  with no secret goes by its address.
   A tool holding two people's keys goes whole when either leaves. In a tool's
   variables and headers and in a skill's settings, a value counts as a secret
   unless it plainly isn't one: a number, an on/off value, a short word, a host,

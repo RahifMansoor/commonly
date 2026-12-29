@@ -28,6 +28,7 @@ const { issueRuntimeTokenForAgent } = require('../../routes/registry/tokens');
 const agentRuntimeAuth = require('../../middleware/agentRuntimeAuth');
 const { sweepAccountDeletions } = require('../../services/accountDeletionService');
 const { soloPodSettle } = require('../../services/soloPodService');
+const agentWebSocketService = require('../../services/agentWebSocketService');
 const AccountDeletion = require('../../models/AccountDeletion');
 const { issueSessionToken } = require('../../services/sessionTokenService');
 const { getObjectStore } = require('../../services/objectStore');
@@ -1182,6 +1183,35 @@ describe('Self-serve account deletion', () => {
     expect((await User.findById(agent._id)).agentRuntimeTokens).toHaveLength(0);
     expect((await AgentInstallation.findById(installation._id)).runtimeTokens).toHaveLength(0);
     expect((await AgentInstallation.findById(installation._id)).status).toBe('paused');
+  });
+
+  it('closes the open sockets of the agents whose keys end, once, and nobody else\'s', async () => {
+    const owner = await makeUser(); const other = await makeUser();
+    const agentNamed = (agentName, instanceId) => makeUser({
+      username: `${agentName}-${instanceId}`, isBot: true, botMetadata: { agentName, instanceId },
+    });
+    const key = (tokenHash, person, agent, fields) => AgentCredential.create({
+      tokenHash, kind: 'runtime', ownerUserId: person._id, agentUserId: agent._id, ...fields,
+    });
+    const mine = await key('socket-mine', owner, await agentNamed('quire', 'reader'));
+    await key('socket-ended', owner, await agentNamed('quire', 'old'), { status: 'revoked' });
+    await key('socket-theirs', other, await agentNamed('quire', 'theirs'));
+    await AgentCredential.create({ tokenHash: 'socket-daemon', kind: 'daemon', ownerUserId: owner._id });
+    const closed = [];
+    const before = agentWebSocketService.agentNamespace;
+    agentWebSocketService.agentNamespace = { in: (room) => ({ disconnectSockets: () => closed.push(room) }) };
+    try {
+      await deletion(app, issueSessionToken(owner)).expect(204);
+      expect(closed).toEqual(['agent:quire:reader']);
+      await sweepAccountDeletions();
+      expect(closed).toHaveLength(1);
+      // A key made late, by a request already past sign-in, ends with its socket too.
+      await AgentCredential.updateOne({ _id: mine._id }, { $set: { status: 'active' } });
+      await sweepAccountDeletions();
+      expect(closed).toEqual(['agent:quire:reader', 'agent:quire:reader']);
+    } finally {
+      agentWebSocketService.agentNamespace = before;
+    }
   });
 
   it('a late backfill refusal preserves an existing token owned by someone else', async () => {
