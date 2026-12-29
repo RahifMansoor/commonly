@@ -88,7 +88,7 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   a connection, a GroupMe or feed access token, a bot id, ingest tokens, an
   installed app, invite links, or an agent's webhook or keys. The admins get
   one email for a site-wide feed. Someone whose own key was in a tool that went
-  gets one email saying so (`agent-tool`). The owner of someone else's connector gets
+  gets an email saying so (`agent-tool`), one for each pod the agent has it in. The owner of someone else's connector gets
   one email about everything of the person's that stopped on it, even when the
   connector is off or in no pod, and not the admins' one as well. A connection
   of their own that was already off ends with no line. The owner's email is

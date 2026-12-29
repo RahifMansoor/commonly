@@ -117,7 +117,7 @@ describe('keys a departed person put in an agent\'s settings', () => {
     expect((await read(row)).environment.mcp).toEqual([]);
     const told = mockMails.filter(({ to }) => to === 'kept@example.com');
     expect(told).toHaveLength(1);
-    expect(told[0].textBody).toMatch(/A tool on the agent Forge <b> in the pod Shared was removed.*add the tool again with your own key/);
+    expect(told[0].textBody).toMatch(/A tool or other setting on the agent Forge <b> in the pod Shared was removed.*add it again with your own key/);
     expect(told[0].htmlBody).toContain('Forge &lt;b&gt;');
     ['gone-person', 'gone@example.com', 'their-key-1', 'makers-key-1'].forEach((word) => expect(JSON.stringify(told)).not.toContain(word));
     expect((await AccountDeletion.findById(gone._id).lean())?.connectionsToAnnounce).toBeUndefined();

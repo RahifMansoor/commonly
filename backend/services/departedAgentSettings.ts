@@ -32,12 +32,13 @@ const inDmPods = async (podIds: Types.ObjectId[]): Promise<(podId: unknown) => b
   return (podId) => dms.has(String(podId));
 };
 
-/** Written before anything ends, so a round that stops halfway still tells the pod. */
-export const announceLater = async (userId: string, entry: IConnectionToAnnounce): Promise<void> => {
-  await AccountDeletion.updateOne(
+/** Written before anything ends, so a round that stops halfway still tells the pod. True when it wasn't listed yet. */
+export const announceLater = async (userId: string, entry: IConnectionToAnnounce): Promise<boolean> => {
+  const { modifiedCount } = await AccountDeletion.updateOne(
     { _id: userId, 'connectionsToAnnounce.connectionId': { $ne: entry.connectionId } },
     { $push: { connectionsToAnnounce: entry } },
   );
+  return modifiedCount > 0;
 };
 
 const dontAnnounce = async (userId: string, connectionId: string): Promise<void> => {
@@ -61,19 +62,21 @@ const strip = async (row: Row, userId: string, isTheirs: (by?: string) => boolea
   const tell = inPod && await hasOwnerToTell(row, userId);
   const rowId = String(row._id);
   // Whoever else had a key in what goes is told themselves, not only the pod.
-  const notices = [...(tell ? [rowId] : []), ...(inPod ? alsoIn.map((person) => `${rowId}:${person}`) : [])];
-  const takeBack = async (): Promise<void> => {
-    for (const id of notices) await dontAnnounce(userId, id); // eslint-disable-line no-await-in-loop
-  };
-  if (tell) {
-    await announceLater(userId, {
+  const notices: IConnectionToAnnounce[] = [
+    ...(tell ? [{
       connectionId: rowId, type: 'agent-settings', podIds: [String(row.podId)], settings: ended,
-    });
-  }
-  for (const id of notices.filter((one) => one !== rowId)) {
+    }] : []),
+    ...(inPod ? alsoIn.map((person) => ({ connectionId: `${rowId}:${person}`, type: 'agent-tool', podIds: [] })) : []),
+  ];
+  // One an earlier pass listed is about what that pass took out, so it stays.
+  const added: string[] = [];
+  for (const notice of notices) {
     // eslint-disable-next-line no-await-in-loop
-    await announceLater(userId, { connectionId: id, type: 'agent-tool', podIds: [] });
+    if (await announceLater(userId, notice)) added.push(notice.connectionId);
   }
+  const takeBack = async (): Promise<void> => {
+    for (const id of added) await dontAnnounce(userId, id); // eslint-disable-line no-await-in-loop
+  };
   const parts = ['runtime', 'environment', 'suppliedBy'];
   const kept = parts.filter((part) => config[part] !== undefined);
   const dropped = parts.filter((part) => config[part] === undefined);
@@ -88,7 +91,7 @@ const strip = async (row: Row, userId: string, isTheirs: (by?: string) => boolea
   } catch (error) {
     // Still in place, so there's nothing to say yet: the round that takes them
     // out lists the pod again.
-    const now = notices.length ? await AgentInstallation.findById(row._id).lean() as Row | null : null;
+    const now = added.length ? await AgentInstallation.findById(row._id).lean() as Row | null : null;
     if (now && withoutSettings(now.config, isTheirs).ended.length) await takeBack();
     throw error;
   }

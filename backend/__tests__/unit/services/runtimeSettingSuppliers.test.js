@@ -105,6 +105,35 @@ describe('whose each key in an agent\'s settings is', () => {
     expect(then(tool({ [name]: `${value}2` }))).toEqual(['crm:bob']);
   });
 
+  it('records a person once for two tools with one name, however often they are saved', () => {
+    let saved = recorded([withKey, withKey], ['ann']);
+    for (let round = 0; round < 4; round += 1) saved = withSuppliers(saved, { environment: { mcp: [withKey, { ...withKey, args: [`${round}`] }] } }, 'bob');
+    expect(peopleOf(saved)).toEqual(['crm:ann']);
+  });
+
+  it.each([
+    ['DB_PASSWORD', 'postgres'], ['DB_PASSWORD', '4821'], ['USE_PASSWORD', 'true'], ['PWD', '/workspace'],
+  ])('ties no other tool to the person who saved %s=%s', (name, value) => {
+    const first = stdio(['crm'], { [name]: value, API_KEY: 'ann-key' });
+    const second = { ...stdio(['mail'], { DB_USER: value, API_KEY: 'bob-key' }), name: 'mail' };
+    expect(peopleOf(withSuppliers(recorded([first], ['ann']), { environment: { mcp: [first, second] } }, 'bob')))
+      .toEqual(['crm:ann', 'mail:bob']);
+  });
+
+  it('goes by the variable for a weak password', () => {
+    const tool = (DB_PASSWORD, extra) => stdio(['crm'], { DB_USER: 'admin', DB_PASSWORD, ...extra });
+    const then = (next) => peopleOf(withSuppliers(recorded([tool('admin')], ['ann']), { environment: { mcp: [next] } }, 'bob'));
+    expect(then(tool('bobs-own'))).toEqual(['crm:bob']);
+    expect(then(tool('admin', { REGION: 'b' }))).toEqual(['crm:ann']);
+    expect(then({ ...tool('admin'), name: 'two' })).toEqual(['two:ann']);
+  });
+
+  it('knows a key in the path of an address', () => {
+    const tool = (extra) => http({ url: 'https://crm.example.com/s/a1b2c3d4e5f6a1b2c3d4/mcp', ...extra });
+    expect(peopleOf(withSuppliers(recorded([tool()], ['ann']), { environment: { mcp: [tool({ headers: { 'X-Api-Key': 'bob-key' } })] } }, 'bob')))
+      .toEqual(['crm:ann', 'crm:bob']);
+  });
+
   it('knows a key in a variable passed to a command', () => {
     const first = stdio(['docker', 'run', '-e', 'GITHUB_PAT=ann-pat', 'crm']);
     expect(peopleOf(withSuppliers(recorded([first], ['ann']), {

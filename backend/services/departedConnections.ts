@@ -442,9 +442,9 @@ const tellToolHolder = async (entry: IConnectionToAnnounce, userId: string, sinc
   const pod = row?.podId ? await Pod.findOne({ _id: row.podId, members: personId }).select('name').lean() : null;
   const where = pod?.name ? `${label} in the pod ${pod.name}` : label;
   await tellPerson(entry, personId, {
-    subject: `A tool you had a key in was removed from ${label.replace(/[\r\n]+/g, ' ')}`,
-    lines: [`A tool on the agent ${where} was removed, because someone else who had a key in it left and their account was deleted. `
-      + 'You had added a key to it too. You can add the tool again with your own key in the agent\'s settings.'],
+    subject: `Something you had a key in was removed from ${label.replace(/[\r\n]+/g, ' ')}`,
+    lines: [`A tool or other setting on the agent ${where} was removed, because someone else who had a key in it left and their account was deleted. `
+      + 'You had added a key to it too. You can add it again with your own key in the agent\'s settings.'],
   }, userId, since);
 };
 

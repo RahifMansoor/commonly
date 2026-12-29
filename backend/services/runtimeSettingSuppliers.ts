@@ -46,13 +46,15 @@ const recordOf = (config: unknown): SuppliedSetting[] => {
 
 /** Everyone on record for each setting. */
 const suppliersOf = (config: unknown): Map<string, string[]> => {
-  const known = new Map<string, string[]>();
-  recordOf(config).forEach(({ key, by }) => known.set(key, [...(known.get(key) || []), String(by)]));
-  return known;
+  const known = new Map<string, Set<string>>();
+  recordOf(config).forEach(({ key, by }) => known.set(key, (known.get(key) || new Set<string>()).add(String(by))));
+  return new Map([...known].map(([key, people]) => [key, [...people]]));
 };
 
-const withRecord = (config: Config, suppliedBy: SuppliedSetting[]): Config => {
+/** Each key and person once: two tools can share a name. */
+const withRecord = (config: Config, records: SuppliedSetting[]): Config => {
   const { suppliedBy: _previous, ...rest } = config;
+  const suppliedBy = [...new Map(records.map((one) => [JSON.stringify([one.key, one.by]), one])).values()];
   return suppliedBy.length ? { ...rest, suppliedBy } : rest;
 };
 
@@ -71,6 +73,8 @@ const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabl
 const PLAIN_WORD = /^(?:[a-z_]{1,12}|[~.]{0,2}\/[\w./-]*)$/i;
 
 // These are keys themselves: an address with a sign-in in it, and one made to post to.
+// Some addresses carry the key as a part of their path.
+const KEY_IN_PATH = /^https?:\/\/\S*?\/(?=[\w.~=-]{20,}(?:[/?#]|$))([\w.~=-]+)/i;
 const KEY_ADDRESS = /:\/\/[^\s/@]+@|^https?:\/\/(?:hooks\.|\S*webhook)/i;
 
 // `-e GITHUB_PAT=…` and `X-Team: …` in a command: a variable or header, as in `env` and `headers`.
@@ -79,9 +83,11 @@ const VARIABLE_NAME = /^(?:[A-Z][A-Z\d_]*|[Xx]-[\w-]+)$/;
 /** `open`: a variable, a header or a skill's setting, where a value is a secret unless it's plainly not. */
 interface Held { name: string; held: string; open: boolean }
 
+const digitsIn = (text = ''): number => text.replace(/\D/g, '').length;
+
 const isSecret = ({ name, held, open }: Held): boolean => {
-  if (!held || /^\$\{\w+\}$/.test(held)) return false;
-  if (KEY_ADDRESS.test(held)) return true;
+  if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD') return false;
+  if (KEY_ADDRESS.test(held) || digitsIn(KEY_IN_PATH.exec(held)?.[1]) >= 3) return true;
   // authDomain reads as auth_Domain.
   const words = name.replace(/([a-z\d])([A-Z])/g, '$1_$2');
   if (PLAIN_NAME.test(words)) return false;
@@ -90,7 +96,7 @@ const isSecret = ({ name, held, open }: Held): boolean => {
   if (SECRET_NAME.test(words)) return true;
   if (open) return !PLAIN_WORD.test(held);
   // A bare argument that looks like a key.
-  return /^[\w.~+=-]{20,}$/.test(held) && held.replace(/\D/g, '').length >= 3;
+  return /^[\w.~+=-]{20,}$/.test(held) && digitsIn(held) >= 3;
 };
 
 const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|token)\s+/i, '');
@@ -124,19 +130,24 @@ const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   return Object.entries(asObject(value)).flatMap(([key, part]) => valuesIn(part, key, open));
 };
 
-interface ReadSetting extends Setting { values: Set<string>; secrets: Set<string> }
+/** A password like `admin` or `4821` says nothing in another place, so it only counts under its own name. */
+const isWeak = (held: string): boolean => PLAIN_VALUE.test(held) || PLAIN_WORD.test(held);
 
-/** A setting with every value in it, and the ones that are secrets. */
+interface ReadSetting extends Setting { values: Set<string>; secrets: Set<string>; weak: Set<string> }
+
+/** A setting with every value in it, the ones that are secrets, and the weak ones with their names. */
 const read = (setting: Setting): ReadSetting => {
   const { path, value } = setting;
   const isTool = path[1] === 'mcp';
   const values = typeof value === 'string' ? valuesIn(value, '', false)
     : Object.entries(asObject(value)).flatMap(([field, part]) => (
       valuesIn(part, field, !isTool || field === 'env' || field === 'headers')));
+  const secrets = values.filter(isSecret);
   return {
     ...setting,
     values: new Set(values.map(({ held }) => held)),
-    secrets: new Set(values.filter(isSecret).map(({ held }) => held)),
+    secrets: new Set(secrets.filter(({ held }) => !isWeak(held)).map(({ held }) => held)),
+    weak: new Set(secrets.filter(({ held }) => isWeak(held)).map(({ name, held }) => `${name}=${held}`)),
   };
 };
 
@@ -155,8 +166,8 @@ const NOBODY = '';
 /**
  * `after` with its record brought up to date. A setting is on record to
  * everyone whose secret may be in it: whoever wrote one keeps it while any
- * secret from before is still there, under whatever name, and a writer who adds
- * a secret is named beside them. One that never had a secret goes by its
+ * secret from before is still there, under whatever name (a weak one, under its
+ * own), and a writer who adds a secret is named beside them. One that never had a secret goes by its
  * address. A setting whose secrets or address were all replaced is the
  * writer's alone. Nobody on record stays nobody, also beside a writer who adds
  * a secret. A record already in `after` is ignored, since a request could have
@@ -176,22 +187,26 @@ export const withSuppliers = (before: unknown, after: Config, writer: unknown): 
     suppliersOfOne(one).forEach((by) => people.add(by));
     whose.set(secret, people);
   }));
-  // One with no secret that is gone under its old name was renamed.
+  // One that is gone under its old name was renamed, if one with its address is new.
   const moved = new Map(earlier.filter((one) => !kept.has(one.key) && !one.secrets.size)
     .map((one) => [`${groupOf(one)} ${addressOf(one.value)}`, one]));
 
   const peopleOf = (setting: ReadSetting): string[] => {
     const same = byKey.get(setting.key);
     if (same && isDeepStrictEqual(same.value, setting.value)) return suppliersOfOne(same);
+    const source = same || moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`);
     const people = new Set([...setting.values].flatMap((held) => [...(whose.get(held) || [])]));
+    if (source && [...setting.weak].some((one) => source.weak.has(one))) suppliersOfOne(source).forEach((by) => people.add(by));
     if (people.size) {
-      if ([...setting.secrets].some((secret) => !whose.has(secret))) people.add(String(writer));
+      if ([...setting.secrets].some((secret) => !whose.has(secret)) || [...setting.weak].some((one) => !source?.weak.has(one))) {
+        people.add(String(writer));
+      }
       return [...people];
     }
-    if (setting.secrets.size) return [String(writer)];
-    if (same && !same.secrets.size && addressOf(same.value) === addressOf(setting.value)) return suppliersOfOne(same);
-    const renamed = moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`);
-    return renamed ? suppliersOfOne(renamed) : [String(writer)];
+    if (setting.secrets.size || setting.weak.size || !source) return [String(writer)];
+    // Neither has a secret now, so it goes by its address.
+    return !source.secrets.size && !source.weak.size && addressOf(source.value) === addressOf(setting.value)
+      ? suppliersOfOne(source) : [String(writer)];
   };
 
   return withRecord(after, settings.flatMap((setting): SuppliedSetting[] => {
