@@ -43,6 +43,7 @@ jest.mock('../../services/adminUserMutationService', () => ({
 
 const axios = require('axios');
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const request = require('supertest');
 const mongoose = require('mongoose');
 const User = require('../../models/User');
@@ -77,6 +78,7 @@ const { upsertGithubGigBinding, findGithubGigBinding } = require('../../reposito
 
 // The real route and its real token checks.
 const http = express();
+http.use(rateLimit({ windowMs: 60_000, limit: 10_000, standardHeaders: false, legacyHeaders: false }));
 http.use(express.json());
 http.use('/api/integrations', integrationRoutes);
 http.get('/signed-in', auth, (req, res) => res.json({ id: req.userId }));
