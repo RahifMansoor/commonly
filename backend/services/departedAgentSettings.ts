@@ -118,7 +118,11 @@ const installersOf = async (
   };
 };
 
-/** Whether nobody else ever installed the agent, also when they only talked to it in a DM or its pods are gone. */
+/**
+ * Whether no row names anybody else as an installer of the agent, uninstalled
+ * ones included. Deleting a pod deletes its rows, so an install only there isn't
+ * seen. Also true when the person themselves only talked to it in a DM.
+ */
 export const nobodyElseInstalled = async (agentName: string, instanceId: string, userId: string): Promise<boolean> => (
   !(await installersOf(agentName, instanceId, userId)).somebodyElse
 );

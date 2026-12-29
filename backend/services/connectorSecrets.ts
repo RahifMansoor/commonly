@@ -172,8 +172,7 @@ export class ConnectorSecretStaleWrite extends Error {
 
 /**
  * `suppliedBy` names the person whose token this is when they don't own the
- * connector, and null says it's the owner's. Left out, the record stays as it
- * is, for a refresh of the same sign-in.
+ * connector, and null says it's the owner's. Left out, the record stays as it is.
  */
 export const put = async (
   integrationId: string,

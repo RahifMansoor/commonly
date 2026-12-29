@@ -105,10 +105,11 @@ export const replaceRefreshedFeedTokens = async (
   config: FeedRefs | null | undefined, read: FeedTokens, refreshed: FeedTokens,
 ): Promise<boolean> => {
   const replace = async (ref: string | undefined, held: string, next: string): Promise<boolean> => (
+    // Compared as it was read, spaces included.
     Boolean(ref && held && next) && connectorSecrets.replaceIfHolding(ref, held, next)
   );
-  if (!await replace(config?.feedAccessTokenRef, material(read.accessToken), material(refreshed.accessToken))) return false;
-  await replace(config?.feedRefreshTokenRef, material(read.refreshToken), material(refreshed.refreshToken));
+  if (!await replace(config?.feedAccessTokenRef, String(read.accessToken || ''), material(refreshed.accessToken))) return false;
+  await replace(config?.feedRefreshTokenRef, String(read.refreshToken || ''), material(refreshed.refreshToken));
   return true;
 };
 

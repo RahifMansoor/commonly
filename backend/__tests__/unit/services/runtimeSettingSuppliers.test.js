@@ -39,6 +39,10 @@ describe('whose each key in an agent\'s settings is', () => {
     ['the variable the key is in', stdio(['crm'], { CRM_TOKEN: 'ann-key' }), stdio(['crm'], { CRM_VALUE: 'ann-key' }), 'ann'],
     ['the key, from a header to a variable', http({ headers: HEADERS }), stdio(['crm'], { CRM_TOKEN: 'ann-key' }), 'ann'],
     ['the key beside an unchanged sign-in address', stdio(['crm'], { API_KEY: 'ann-key', AUTH_URL: 'https://id.example.com/a' }), stdio(['crm'], { API_KEY: 'bob-key', AUTH_URL: 'https://id.example.com/a' }), 'bob'],
+    ...[['AUTH_DOMAIN', 'acme.auth0.example'], ['AUTH_REGION', 'us-east-1'], ['SESSION_NAME', 'crm-prod-2'], ['AUTHORITY', 'login.acme.example']].map(([name, value]) => [
+      `the key beside an unchanged ${name}`, stdio(['crm'], { API_KEY: 'ann-key', [name]: value }), stdio(['crm'], { API_KEY: 'bob-key', [name]: value }), 'bob',
+    ]),
+    ['the key in an address', http({ url: 'https://crm.example.com/mcp?team=a&api_key=ann-key' }), http({ url: 'https://crm.example.com/mcp?team=b&api_key=ann-key' }), 'ann'],
     ['the key beside a header that names its variable', stdio(['crm', '--header', 'Authorization: Bearer ${API_KEY}'], { API_KEY: 'ann-key' }), // eslint-disable-line no-template-curly-in-string
       stdio(['crm', '--header', 'Authorization: Bearer ${API_KEY}'], { API_KEY: 'bob-key' }), 'bob'], // eslint-disable-line no-template-curly-in-string
   ])('%s changed: it is the writer\'s only when the key or address was replaced', (_, first, then, whose) => {
@@ -58,6 +62,46 @@ describe('whose each key in an agent\'s settings is', () => {
     const saved = { environment: { mcp: first }, suppliedBy: [{ key: 'environment.mcp.crm', by: 'ann' }] };
     expect(withSuppliers(saved, { environment: { mcp: then } }, 'bob').suppliedBy)
       .toEqual(then.map(({ name }, at) => ({ key: `environment.mcp.${name}`, by: whose[at] })));
+  });
+
+  const recorded = (mcp, people) => ({
+    environment: { mcp }, suppliedBy: people.map((by) => ({ key: 'environment.mcp.crm', by })),
+  });
+  const peopleOf = (config) => (config.suppliedBy || []).map(({ key, by }) => `${key.split('.').pop()}:${by}`);
+
+  it('names everyone whose key is in a tool, and the tool goes when either of them does', () => {
+    const both = stdio(['crm'], { API_KEY: 'ann-key', OTHER_TOKEN: 'bob-key' });
+    const saved = withSuppliers(recorded([withKey], ['ann']), { environment: { mcp: [both] } }, 'bob');
+    expect(peopleOf(saved)).toEqual(['crm:ann', 'crm:bob']);
+    expect(peopleOf(withSuppliers(saved, { environment: { mcp: [{ ...both, args: ['--fast'] }] } }, 'cat'))).toEqual(['crm:ann', 'crm:bob']);
+    ['ann', 'bob'].forEach((person) => {
+      expect(withoutSettings(saved, (by) => by === person)).toEqual({ config: { environment: { mcp: [] } }, ended: ['keys'] });
+    });
+    expect(withoutSettings(saved, (by) => !by).ended).toEqual([]);
+    expect(peopleOf(withSuppliers(saved, { environment: { mcp: [stdio(['crm'], { API_KEY: 'cat-key' })] } }, 'cat'))).toEqual(['crm:cat']);
+  });
+
+  it('names someone who adds a key to a tool nobody is recorded for', () => {
+    const both = stdio(['crm'], { API_KEY: 'ann-key', OTHER_TOKEN: 'bob-key' });
+    expect(peopleOf(withSuppliers(recorded([withKey], []), { environment: { mcp: [both] } }, 'bob'))).toEqual(['crm:bob']);
+  });
+
+  it('leaves a separate tool its own supplier when only a plain value is the same', () => {
+    const first = stdio(['crm'], { API_KEY: 'ann-key', AUTH_REGION: 'us-east-1' });
+    const second = { ...stdio(['mail'], { API_KEY: 'bob-key', REGION: 'us-east-1' }), name: 'mail' };
+    expect(peopleOf(withSuppliers(recorded([first], ['ann']), { environment: { mcp: [first, second] } }, 'bob')))
+      .toEqual(['crm:ann', 'mail:bob']);
+  });
+
+  it.each([
+    ['one long word', 'a'.repeat(100000)],
+    ['many pairs before a line break', `${'=a:x'.repeat(25000)}\n`],
+    ['many short words', 'a '.repeat(50000)],
+  ])('reads %s quickly', (_, text) => {
+    const started = Date.now();
+    const saved = { runtime: { skillEnv: { s: { note: text } } } };
+    withSuppliers(saved, { runtime: { skillEnv: { s: { note: `${text}b` } } } }, 'bob');
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('keeps an edited one with no record that way', () => {
