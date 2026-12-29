@@ -119,14 +119,16 @@ const revokeOwnedAccess = async (userId: string): Promise<void> => {
 
   const credentials = await AgentCredential.find({ ownerUserId: userId }).select('_id status agentUserId').lean();
   // A key is only checked when a socket opens, so the open ones close with it.
-  // Somebody else's runtime for the same agent can connect again. A key that
-  // had ended before this round closes nothing.
+  // They go first: a key whose owner is leaving is refused already, and a round
+  // that stops here finds the key still active next time. Somebody else's
+  // runtime for the same agent can connect again. A key that had ended before
+  // this round closes nothing.
   const ending = credentials.filter(({ status, agentUserId }) => status === 'active' && agentUserId);
   const agents = ending.length ? await User.find({ _id: { $in: ending.map(({ agentUserId }) => agentUserId) } })
     .select('username botMetadata').lean() : [];
-  await AgentCredential.revokeCascade(credentials.map((credential) => credential._id));
   // eslint-disable-next-line global-require, @typescript-eslint/no-require-imports
   if (agents.length) agents.forEach((agent) => require('./agentWebSocketService').disconnectAccount(agent));
+  await AgentCredential.revokeCascade(credentials.map((credential) => credential._id));
   await Machine.deleteMany({ ownerUserId: userId });
   // DM membership is historical: removing one side would break strict 1:1.
   // The deleted account cannot authenticate; its owned runtimes pause below.

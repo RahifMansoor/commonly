@@ -160,7 +160,7 @@ const signInsIn = (text: string): Held[] => [...text.matchAll(SIGN_IN)].flatMap(
 const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   if (typeof value === 'string') {
     // Settings written as JSON in one variable or argument, also as `--config={…}`.
-    const [, label, json] = /^(?:([^\s={[]+)=)?(\s*[{[][^]*)$/.exec(value) || [];
+    const [, label, json] = /^(?:([\w-]+)=)?(\s*[{[][^]*)$/.exec(value) || [];
     if (json) {
       try {
         const inner = valuesIn(JSON.parse(json), label || name, open || VARIABLE_NAME.test(label || ''));
