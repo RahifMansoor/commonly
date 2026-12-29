@@ -63,8 +63,8 @@ const SECRET_NAME = /key|token|secret|pass|pwd|auth|cred|bearer|cookie|session|(
 // Even a number or a common word is the secret under one of these.
 const ALWAYS_SECRET = /passw|passphrase|passcode|pwd|secret|(?:^|[_-])(?:pass|pin|otp)$/i;
 
-// AUTH_DOMAIN and SESSION_REGION say where or how, not what the secret is.
-const PLAIN_NAME = /(?:^|[_-])(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|username|provider|model|version|level|port|ttl|timeout)$/i;
+// AUTH_DOMAIN and SESSION_REGION say where or how, not what the secret is. Nor do PATH or GITHUB_ORG.
+const PLAIN_NAME = /(?:^|[_-])(?:domain|host|hostname|region|zone|realm|tenant|issuer|audience|scopes?|mode|type|name|user|username|provider|model|version|level|port|ttl|timeout|path|lang|locale|tz|timezone|org|organi[sz]ation|project|team)$/i;
 
 // A number, a switch or mode word, a host, an address or a reference to a variable.
 const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabled|disabled|required|optional|token|basic|bearer|digest|jwt|oauth2?|header|cookie|api[-_]?key|(?:[a-z\d-]{1,63}\.){1,5}[a-z]{2,12}|https?:\/\/[^\s@?]+|\$\{\w+\})?$/i;
@@ -72,8 +72,6 @@ const PLAIN_VALUE = /^(?:[\d.,+-]{1,10}|true|false|on|off|yes|no|none|auto|enabl
 // What else a value can be when its name says nothing of a secret.
 const PLAIN_WORD = /^(?:[a-z_]{1,12}|[~.]{0,2}\/[\w./-]*)$/i;
 
-// Some addresses carry a key as a part of their path.
-const KEY_IN_PATH = /^https?:\/\/\S*?\/(?=[\w.~=-]{20,}(?:[/?#]|$))([\w.~=-]+)/i;
 // These are keys themselves: an address with a sign-in in it, and one made to post to.
 const KEY_ADDRESS = /:\/\/[^\s/@]+@|^https?:\/\/(?:hooks\.|\S*webhook)/i;
 
@@ -83,22 +81,38 @@ const VARIABLE_NAME = /^(?:[A-Z][A-Z\d_]*|[Xx]-[\w-]+)$/;
 /** `open`: a variable, a header or a skill's setting, where a value is a secret unless it's plainly not. */
 interface Held { name: string; held: string; open: boolean }
 
-const digitsIn = (text = ''): number => text.replace(/\D/g, '').length;
+const digitsIn = (text: string): number => text.replace(/\D/g, '').length;
 
-const isKeyAddress = (held: string): boolean => KEY_ADDRESS.test(held) || digitsIn(KEY_IN_PATH.exec(held)?.[1]) >= 3;
+const looksLikeKey = (held: string): boolean => /^[\w.~+=-]{20,}$/.test(held) && digitsIn(held) >= 3;
 
-const isSecret = ({ name, held, open }: Held): boolean => {
-  if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD') return false;
-  if (isKeyAddress(held)) return true;
+/** Some addresses carry a key as a part of their path. */
+const hasKeyInPath = (held: string): boolean => /^https?:\/\//i.test(held)
+  && held.split(/[?#\s]/)[0].split('/').slice(3).some(looksLikeKey);
+
+const isKeyAddress = (held: string): boolean => KEY_ADDRESS.test(held) || hasKeyInPath(held);
+
+/**
+ * How sure it is that a value is a secret. A `strong` one is the same secret
+ * wherever it turns up. A `weak` one is a password like `admin` or `4821`, which
+ * says nothing under another name. A `likely` one only has a name that doesn't
+ * say what it is: `acme-inc` can be in two people's tools, so it counts within
+ * one setting.
+ */
+type Certainty = 'strong' | 'weak' | 'likely';
+
+const certaintyOf = ({ name, held, open }: Held): Certainty | null => {
+  if (!held || /^(?:true|false|\$\{\w+\})$/i.test(held) || name === 'PWD') return null;
+  if (isKeyAddress(held)) return 'strong';
+  const named = PLAIN_VALUE.test(held) || PLAIN_WORD.test(held) ? 'weak' : 'strong';
   // authDomain reads as auth_Domain.
   const words = name.replace(/([a-z\d])([A-Z])/g, '$1_$2');
-  if (PLAIN_NAME.test(words)) return false;
-  if (ALWAYS_SECRET.test(words)) return true;
-  if (PLAIN_VALUE.test(held)) return false;
-  if (SECRET_NAME.test(words)) return true;
-  if (open) return !PLAIN_WORD.test(held);
-  // A bare argument that looks like a key.
-  return /^[\w.~+=-]{20,}$/.test(held) && digitsIn(held) >= 3;
+  if (PLAIN_NAME.test(words)) return null;
+  if (ALWAYS_SECRET.test(words)) return named;
+  if (PLAIN_VALUE.test(held)) return null;
+  if (SECRET_NAME.test(words)) return named;
+  // Also a bare argument that looks like a key.
+  if (looksLikeKey(held)) return 'strong';
+  return open && !PLAIN_WORD.test(held) ? 'likely' : null;
 };
 
 const bare = (held: string): string => held.trim().replace(/^(?:bearer|basic|token)\s+/i, '');
@@ -132,24 +146,32 @@ const valuesIn = (value: unknown, name: string, open: boolean): Held[] => {
   return Object.entries(asObject(value)).flatMap(([key, part]) => valuesIn(part, key, open));
 };
 
-/** A password like `admin` or `4821` says nothing in another place, so it only counts under its own name. */
-const isWeak = (held: string): boolean => !isKeyAddress(held) && (PLAIN_VALUE.test(held) || PLAIN_WORD.test(held));
+interface ReadSetting extends Setting {
+  values: Set<string>; secrets: Set<string>; likely: Set<string>; weak: Set<string>; hasSecret: boolean;
+}
 
-interface ReadSetting extends Setting { values: Set<string>; secrets: Set<string>; weak: Set<string> }
-
-/** A setting with every value in it, the ones that are secrets, and the weak ones with their names. */
+/** A setting with every value in it, and its secrets by how sure they are. The weak ones go with their names. */
 const read = (setting: Setting): ReadSetting => {
   const { path, value } = setting;
   const isTool = path[1] === 'mcp';
   const values = typeof value === 'string' ? valuesIn(value, '', false)
     : Object.entries(asObject(value)).flatMap(([field, part]) => (
       valuesIn(part, field, !isTool || field === 'env' || field === 'headers')));
-  const secrets = values.filter(isSecret);
+  const found = {
+    values: new Set<string>(), strong: new Set<string>(), likely: new Set<string>(), weak: new Set<string>(),
+  };
+  values.forEach((one) => {
+    found.values.add(one.held);
+    const certainty = certaintyOf(one);
+    if (certainty) found[certainty].add(certainty === 'weak' ? `${one.name}=${one.held}` : one.held);
+  });
   return {
     ...setting,
-    values: new Set(values.map(({ held }) => held)),
-    secrets: new Set(secrets.filter(({ held }) => !isWeak(held)).map(({ held }) => held)),
-    weak: new Set(secrets.filter(({ held }) => isWeak(held)).map(({ name, held }) => `${name}=${held}`)),
+    values: found.values,
+    secrets: found.strong,
+    likely: found.likely,
+    weak: found.weak,
+    hasSecret: found.strong.size + found.likely.size + found.weak.size > 0,
   };
 };
 
@@ -168,8 +190,9 @@ const NOBODY = '';
 /**
  * `after` with its record brought up to date. A setting is on record to
  * everyone whose secret may be in it: whoever wrote one keeps it while any
- * secret from before is still there, under whatever name (a weak one, under its
- * own), and a writer who adds a secret is named beside them. One that never had a secret goes by its
+ * secret from before is still there, and a writer who adds one is named beside
+ * them. A strong one counts under whatever name and in any setting, the others
+ * only in the same or a renamed setting. One that never had a secret goes by its
  * address. A setting whose secrets or address were all replaced is the
  * writer's alone. Nobody on record stays nobody, also beside a writer who adds
  * a secret. A record already in `after` is ignored, since a request could have
@@ -189,8 +212,10 @@ export const withSuppliers = (before: unknown, after: Config, writer: unknown): 
     suppliersOfOne(one).forEach((by) => people.add(by));
     whose.set(secret, people);
   }));
-  // One that is gone under its old name was renamed, if one with its address is new.
-  const moved = new Map(earlier.filter((one) => !kept.has(one.key) && !one.secrets.size)
+  // One that is gone under its old name was renamed, if one with its address is
+  // new. Of two with one address, one with no secret is known by nothing else.
+  const gone = earlier.filter((one) => !kept.has(one.key));
+  const moved = new Map([...gone.filter((one) => one.hasSecret), ...gone.filter((one) => !one.hasSecret)]
     .map((one) => [`${groupOf(one)} ${addressOf(one.value)}`, one]));
 
   const peopleOf = (setting: ReadSetting): string[] => {
@@ -198,16 +223,18 @@ export const withSuppliers = (before: unknown, after: Config, writer: unknown): 
     if (same && isDeepStrictEqual(same.value, setting.value)) return suppliersOfOne(same);
     const source = same || moved.get(`${groupOf(setting)} ${addressOf(setting.value)}`);
     const people = new Set([...setting.values].flatMap((held) => [...(whose.get(held) || [])]));
-    if (source && [...setting.weak].some((one) => source.weak.has(one))) suppliersOfOne(source).forEach((by) => people.add(by));
+    if (source && ([...setting.weak].some((one) => source.weak.has(one))
+      || [...setting.values].some((held) => source.likely.has(held)))) suppliersOfOne(source).forEach((by) => people.add(by));
     if (people.size) {
-      if ([...setting.secrets].some((secret) => !whose.has(secret)) || [...setting.weak].some((one) => !source?.weak.has(one))) {
+      const isNew = (held: string) => !whose.has(held) && !source?.likely.has(held);
+      if ([...setting.secrets, ...setting.likely].some(isNew) || [...setting.weak].some((one) => !source?.weak.has(one))) {
         people.add(String(writer));
       }
       return [...people];
     }
-    if (setting.secrets.size || setting.weak.size || !source) return [String(writer)];
+    if (setting.hasSecret || !source) return [String(writer)];
     // Neither has a secret now, so it goes by its address.
-    return !source.secrets.size && !source.weak.size && addressOf(source.value) === addressOf(setting.value)
+    return !source.hasSecret && addressOf(source.value) === addressOf(setting.value)
       ? suppliersOfOne(source) : [String(writer)];
   };
 

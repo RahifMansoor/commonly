@@ -65,12 +65,17 @@ marked account, so a concurrent promotion and deletion cannot cross that boundar
   (`runtimeSettingSuppliers.ts`; only the server writes it, and a copied row
   carries it). A setting is on record to everyone who put a secret in it, until
   every secret that was there is replaced; moving one to another name or a
-  renamed entry changes nothing. A setting with no secret goes by its address.
+  renamed entry changes nothing. Two kinds count for less: a short word or number
+  under a name like `DB_PASSWORD` only counts under that name, and a value whose
+  name doesn't say what it is only within its own setting, unless it looks like a
+  key. A setting with no secret goes by its address.
   A tool holding two people's keys goes whole when either leaves. In a tool's
   variables and headers and in a skill's settings, a value counts as a secret
   unless it plainly isn't one: a number, an on/off value, a short word, a host,
-  an address with no sign-in, a path, a reference to a variable, or a value whose
-  name ends in `_REGION`, `_DOMAIN`, `_NAME` and the like. When somebody adds a
+  an address with no sign-in or key in it, a path, a reference to a variable, or a
+  value whose name ends in `_REGION`, `_ORG`, `_NAME` and the like. An address
+  made to post to counts as a key, and so does a short word or number under a
+  password's name. When somebody adds a
   key to a setting with nobody on record, it keeps an empty record beside
   theirs. A setting saved before that stays, unless the person
   leaving is the agent's only installer: then it counts as theirs. A user

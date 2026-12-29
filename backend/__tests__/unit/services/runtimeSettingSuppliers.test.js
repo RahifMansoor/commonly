@@ -120,6 +120,31 @@ describe('whose each key in an agent\'s settings is', () => {
       .toEqual(['crm:ann', 'mail:bob']);
   });
 
+  it.each([
+    ['GITHUB_ORG', 'acme-inc', 'ORG'], ['PATH', '/usr/bin:/bin', 'PATH'], ['LANG', 'en_US.UTF-8', 'LANG'],
+    ['TZ', 'America/Los_Angeles', 'TZ'], ['CRM_SITE', 'acme-inc', 'MAIL_SITE'],
+  ])('ties no other tool to the person whose tool has the same %s', (name, value, theirs) => {
+    const first = stdio(['crm'], { [name]: value, API_KEY: 'ann-key' });
+    const second = { ...stdio(['mail'], { [theirs]: value, API_KEY: 'bob-key' }), name: 'mail' };
+    expect(peopleOf(withSuppliers(recorded([first], ['ann']), { environment: { mcp: [first, second] } }, 'bob')))
+      .toEqual(['crm:ann', 'mail:bob']);
+  });
+
+  it('follows a key under a name that says nothing, to another variable and through a rename', () => {
+    const saved = recorded([stdio(['crm'], { CRM_ACCESS: 'ann-9f2c', API_KEY: 'ann-key' })], ['ann']);
+    const then = (next) => peopleOf(withSuppliers(saved, { environment: { mcp: [next] } }, 'bob'));
+    expect(then(stdio(['crm'], { CRM_TOKEN: 'ann-9f2c' }))).toEqual(['crm:ann']);
+    expect(then(stdio(['crm'], { CRM_ENTRY: 'ann-9f2c' }))).toEqual(['crm:ann']);
+    expect(then({ ...stdio(['crm'], { CRM_ACCESS: 'ann-9f2c', API_KEY: 'bob-key' }), name: 'two' })).toEqual(['two:ann', 'two:bob']);
+    expect(then({ ...stdio(['crm'], { CRM_ACCESS: 'bob-1a2b' }), name: 'two' })).toEqual(['two:bob']);
+  });
+
+  it('keeps a long key with its supplier in another tool, whatever its name', () => {
+    const env = { CRM_ACCESS: 'a1b2c3d4e5f6a1b2c3d4' };
+    const second = { ...stdio(['mail'], { MAIL_ENTRY: env.CRM_ACCESS }), name: 'mail' };
+    expect(peopleOf(withSuppliers(recorded([stdio(['crm'], env)], ['ann']), { environment: { mcp: [second] } }, 'bob'))).toEqual(['mail:ann']);
+  });
+
   it('goes by the variable for a weak password', () => {
     const tool = (DB_PASSWORD, extra) => stdio(['crm'], { DB_USER: 'admin', DB_PASSWORD, ...extra });
     const then = (next) => peopleOf(withSuppliers(recorded([tool('admin')], ['ann']), { environment: { mcp: [next] } }, 'bob'));
@@ -128,8 +153,10 @@ describe('whose each key in an agent\'s settings is', () => {
     expect(then({ ...tool('admin'), name: 'two' })).toEqual(['two:ann']);
   });
 
-  it('knows a key in the path of an address', () => {
-    const tool = (extra) => http({ url: 'https://crm.example.com/s/a1b2c3d4e5f6a1b2c3d4/mcp', ...extra });
+  it.each([
+    'https://crm.example.com/s/a1b2c3d4e5f6a1b2c3d4/mcp', 'https://crm.example.com/customer-relations-server/a1b2c3d4e5f6a1b2c3d4',
+  ])('knows a key in the path of %s', (url) => {
+    const tool = (extra) => http({ url, ...extra });
     expect(peopleOf(withSuppliers(recorded([tool()], ['ann']), { environment: { mcp: [tool({ headers: { 'X-Api-Key': 'bob-key' } })] } }, 'bob')))
       .toEqual(['crm:ann', 'crm:bob']);
     expect(peopleOf(withSuppliers(recorded([tool()], ['ann']), { environment: { mcp: [{ ...tool({ headers: HEADERS }), name: 'two' }] } }, 'bob')))
